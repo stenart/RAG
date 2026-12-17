@@ -1,0 +1,153 @@
+//! Local SQLite retrieval with optional OpenAI-compatible embeddings and chat.
+//!
+//! ```no_run
+//! # fn main() -> anyhow::Result<()> {
+//! let rag = rust_rag::Rag::open("rag.toml")?;
+//! rag.index(Default::default())?;
+//! for hit in rag.search("token budget", Some(3))? {
+//!     println!("{}:{} {}", hit.path, hit.start_line, hit.text);
+//! }
+//! # Ok(()) }
+//! ```
+mod budget;
+mod chunk;
+pub mod config;
+pub mod credentials;
+pub mod discovery;
+mod extract;
+mod fit;
+mod http;
+mod index;
+mod injection;
+mod model;
+mod rerank;
+mod scan;
+mod search;
+mod store;
+mod tokenize;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::Serialize;
+
+pub use config::{Config, Mode};
+pub use fit::{FitRequest, Fitted};
+pub use index::{IndexReport, Skipped};
+pub use injection::InjectedContext;
+pub use scan::Plan;
+pub use search::Hit;
+
+#[derive(Debug, Default)]
+pub struct IndexOptions {
+    /// Force re-extraction and re-embedding of unchanged files.
+    pub rebuild: bool,
+    /// Omit malformed documents. Network, filesystem and database errors remain fatal.
+    pub skip_errors: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Answer {
+    pub answer: String,
+    pub sources: Vec<Hit>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Status {
+    pub database: PathBuf,
+    pub mode: Mode,
+    pub indexed: bool,
+    pub settings_match: bool,
+    pub files: usize,
+    pub chunks: usize,
+    pub dimension: Option<usize>,
+}
+
+/// A blocking client. Each operation opens its own SQLite snapshot.
+pub struct Rag {
+    config: Config,
+}
+
+impl Rag {
+    /// Open the configuration selected by RUST_RAG_CONFIG or the standard search paths.
+    pub fn discover() -> Result<Self> {
+        Self::new(Config::discover(None)?)
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::new(Config::load(path)?)
+    }
+
+    pub fn new(config: Config) -> Result<Self> {
+        config.validate()?;
+        Ok(Self { config })
+    }
+
+    /// Preview eligible paths without parsing documents, writing to disk or calling models.
+    pub fn plan(&self) -> Result<Plan> {
+        scan::discover(&self.config)
+    }
+
+    /// Refresh the index atomically, removing files that have left the corpus.
+    pub fn index(&self, options: IndexOptions) -> Result<IndexReport> {
+        index::refresh(&self.config, options.rebuild, options.skip_errors)
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let mut status = Status {
+            database: self.config.paths.database.clone(),
+            mode: self.config.retrieval.mode,
+            indexed: false,
+            settings_match: false,
+            files: 0,
+            chunks: 0,
+            dimension: None,
+        };
+        if status.database.try_exists()? {
+            let mut db = store::open(&status.database, false)?;
+            let tx = db.transaction()?;
+            if let Some(meta) = store::metadata(&tx)? {
+                status.indexed = true;
+                status.dimension = meta.dimension;
+                status.settings_match = meta.signature
+                    == self
+                        .config
+                        .signature(self.config.tokenizer_bytes()?.as_deref())?;
+                (status.files, status.chunks) = store::counts(&tx)?;
+            }
+        }
+        Ok(status)
+    }
+
+    pub fn search(&self, query: &str, top_k: Option<usize>) -> Result<Vec<Hit>> {
+        search::retrieve(
+            &self.config,
+            query,
+            top_k,
+            self.config.tokenizer_bytes()?.as_deref(),
+            &[],
+        )
+    }
+
+    /// Retrieve and format a bounded, untrusted reference block without calling chat.
+    pub fn context(&self, question: &str) -> Result<InjectedContext> {
+        injection::build(&self.config, question)
+    }
+
+    /// Locally fit the complete OpenCode prompt into its effective model window.
+    pub fn fit(&self, request: FitRequest) -> Result<Fitted> {
+        fit::fit(&self.config, request)
+    }
+
+    /// Send only the selected passages and question to the chat endpoint.
+    pub fn ask(&self, question: &str, top_k: Option<usize>) -> Result<Answer> {
+        let mut sources = self.search(question, top_k)?;
+        let answer = if sources.is_empty() {
+            "No matching passages found in the index.".to_owned()
+        } else {
+            let remote = model::Remote::new(&self.config, &self.config.chat, "chat")?;
+            remote.answer(question, &mut sources)?
+        };
+        Ok(Answer { answer, sources })
+    }
+}

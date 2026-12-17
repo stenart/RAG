@@ -1,0 +1,95 @@
+# 'rust-rag init' creates ./rag.toml. 'rust-rag init --user' creates a user config.
+# 'rust-rag config-path' reports the selected file. Paths are relative to that file.
+# For a shared user config, set roots to the directories you want to search.
+# Replace 32768 with the API's context window in tokens. No input/output quotas.
+context_limit = 32768
+timeout_seconds = 90
+embedding_batch_size = 16
+
+# All Rust HTTP requests verify TLS with system trust roots. The default uses
+# standard proxy variables and supported platform proxy settings. Other choices
+# are "direct" or an HTTP(S) URL such as "http://proxy.example.org:3128".
+# Use NO_PROXY for bypasses. Keep proxy credentials out of this file.
+[network]
+proxy = "system"
+
+[paths]
+roots = ["."]
+database = ".rust-rag/index.sqlite3"
+# Shared local tokenizer for chunking and request budgets. Without a local
+# file, chunking uses characters. See per-model tokenization choices below.
+# tokenizer = "models/tokenizer.json"
+
+[files]
+# Glob patterns are relative to each root. Use **/ to match at any depth.
+exclude = ["**/private/**", "**/secrets.*", "**/*.min.js", "**/*.lock"]
+max_bytes = 16777216
+# Uncomment to replace the built-in extension list.
+# extensions = ["pdf", "docx", "xlsx", "md", "rs", "py", "ts"]
+
+[chunking]
+# Units are Unicode characters by default, tokens with paths.tokenizer.
+size = 1200
+overlap = 150
+
+[retrieval]
+# lexical = local SQLite FTS5, vector = embeddings, hybrid = both.
+mode = "lexical"
+top_k = 5
+
+# Automatically shrink or omit references as the OpenCode conversation grows.
+[injection]
+enabled = true
+# context_limit = 32768       # override the global window for OpenCode
+# tokenizer = "models/opencode/tokenizer.json"
+# top_k = 3                   # otherwise inherits the active search default
+max_context_chars = 6000
+# max_context_tokens = 1200   # optional extra ceiling on just the RAG block
+# min_score = 0.4             # check the score scale before choosing a cutoff
+# stop_words = []             # replace English stop words for keyword matching
+
+# Per model, choose api_key_env OR api_key_keyring, or leave both commented for
+# unauthenticated servers. The keyring setting is an account label. Save the key
+# using 'rust-rag credential set embeddings' (or reranker or chat).
+# Optional second stage, used by search, ask and OpenCode. Enabling this sends
+# questions and candidate text to the reranker even in lexical mode.
+[reranker]
+enabled = false
+api = "rerank"                # "rerank" -> /rerank, "chat" -> /chat/completions
+base_url = "http://127.0.0.1:1234/v1"
+model = "bge-reranker-v2-m3"
+candidates = 30
+# top_k = 5
+# min_score = 0.35
+# api_key_env = "RUST_RAG_RERANK_KEY"
+# api_key_keyring = "work-reranker"
+# context_limit = 8192
+# Choose remote or local independently for each model, including chat reranking.
+# tokenizer_source = "remote"   # POST /v1/tokenize on this model's host
+# tokenize_field = "text"       # text (default), prompt, input or content
+# tokenize_endpoint = "/v1/tokenize"  # optional path from the host root
+# For local counting, set tokenizer_source = "local" and provide a JSON file.
+# tokenizer = "models/reranker/tokenizer.json"
+
+# Set your own OpenAI-compatible base URLs, including any API version prefix.
+[embeddings]
+base_url = "http://127.0.0.1:1234/v1"
+model = "text-embedding-3-small"
+# api_key_env = "RUST_RAG_API_KEY"
+# api_key_keyring = "work-embeddings"
+# context_limit = 8192
+# tokenizer_source = "local"    # requires tokenizer below or paths.tokenizer
+# tokenizer = "models/embeddings/tokenizer.json"
+# For remote counting, change tokenizer_source to "remote".
+# tokenize_field = "text"
+# tokenize_endpoint = "/v1/tokenize"
+# Omitting tokenizer_source keeps the existing model JSON, shared JSON,
+# then UTF-8 byte fallback. Explicit local or remote never falls back to bytes.
+
+[chat]
+base_url = "http://127.0.0.1:1234/v1"
+model = "gpt-4o-mini"
+# api_key_env = "RUST_RAG_API_KEY"
+# api_key_keyring = "work-chat"
+# context_limit = 32768
+# tokenizer = "models/chat/tokenizer.json"

@@ -1,0 +1,8 @@
+/target/
+/rag.toml
+.rust-rag/
+node_modules/
+*.sqlite3
+*.sqlite3-*
+/bin/rust-rag
+/bin/rust-rag.exe

@@ -1,0 +1,13 @@
+# Self-contained offline search across five file formats.
+[paths]
+roots = ["../tests/fixtures"]
+database = ".rust-rag/demo.sqlite3"
+tokenizer = "tokenizer.json"
+
+[chunking]
+size = 32
+overlap = 4
+
+[retrieval]
+mode = "lexical"
+top_k = 3

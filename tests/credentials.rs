@@ -1,0 +1,81 @@
+//! Exercise config and CLI behavior without touching a user's credential store.
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+};
+
+use anyhow::Result;
+use rust_rag::Rag;
+use tempfile::tempdir;
+
+#[test]
+fn explicit_key_sources_are_exclusive_and_loaded_only_for_model_calls() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("rag.toml");
+    for model in ["embeddings", "reranker", "chat"] {
+        for settings in [
+            "api_key_keyring = ' '",
+            "api_key_keyring = 'work'\napi_key_env = 'MODEL_TOKEN'",
+            "api_key_env = ''",
+        ] {
+            fs::write(&path, format!("[{model}]\n{settings}"))?;
+            assert!(Rag::open(&path).is_err());
+        }
+    }
+
+    fs::write(dir.path().join("test.md"), "asteroid")?;
+    fs::write(
+        &path,
+        r#"
+[embeddings]
+api_key_keyring = "work"
+[reranker]
+api_key_keyring = "work"
+[chat]
+api_key_keyring = "work"
+"#,
+    )?;
+    // No endpoint is configured. Local operations must never require the store.
+    let rag = Rag::open(&path)?;
+    assert_eq!(rag.index(Default::default())?.updated, 1);
+    assert_eq!(rag.search("asteroid", None)?.len(), 1);
+    assert!(rag.status()?.settings_match);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unavailable_secret_service_fails_closed_and_does_not_save_a_file() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("rag.toml");
+    let config = "[embeddings]\nbase_url='https://invalid.example/v1'\napi_key_keyring='example'";
+    fs::write(&path, config)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-rag"))
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            "unix:path=/nonexistent-rust-rag-test/bus",
+        )
+        .env_remove("RUST_RAG_CONFIG")
+        .args(["--json", "credential", "set", "embeddings", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"private-test-value\n")?;
+    let out = child.wait_with_output()?;
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(error.contains("OS password store") && !error.contains("private-test-value"));
+    assert_eq!(fs::read_to_string(path)?, config);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}

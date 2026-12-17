@@ -1,0 +1,481 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+pub const EXAMPLE: &str = include_str!("../rag.example.toml");
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub paths: Paths,
+    pub network: Network,
+    pub files: Files,
+    pub chunking: Chunking,
+    pub retrieval: Retrieval,
+    pub injection: Injection,
+    pub embeddings: Model,
+    pub chat: Model,
+    pub reranker: Reranker,
+    pub context_limit: usize,
+    pub timeout_seconds: u64,
+    pub embedding_batch_size: usize,
+    #[serde(skip)]
+    pub(crate) source: PathBuf,
+}
+
+/// Shared HTTP policy for Rust requests, including remote tokenization.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    /// "system" (default), "direct", or a fixed HTTP(S) proxy URL.
+    pub proxy: String,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Self {
+            proxy: "system".to_owned(),
+        }
+    }
+}
+
+impl Network {
+    fn validate(&self) -> Result<()> {
+        if !matches!(self.proxy.as_str(), "system" | "direct") {
+            ensure!(
+                Url::parse(&self.proxy).is_ok_and(|url| valid_url(&url) && url.path() == "/"),
+                "network.proxy must be system, direct, or an HTTP(S) proxy URL without credentials, path, query or fragment"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn valid_url(url: &Url) -> bool {
+    matches!(url.scheme(), "https" | "http")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Paths {
+    pub roots: Vec<PathBuf>,
+    pub database: PathBuf,
+    pub tokenizer: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Files {
+    pub exclude: Vec<String>,
+    pub extensions: Option<Vec<String>>,
+    pub max_bytes: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Chunking {
+    pub size: usize,
+    pub overlap: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Lexical,
+    Vector,
+    Hybrid,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Retrieval {
+    pub mode: Mode,
+    pub top_k: usize,
+}
+
+/// Presentation settings for automatic OpenCode context. These never change the index.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Injection {
+    pub enabled: bool,
+    pub context_limit: Option<usize>,
+    pub tokenizer: Option<PathBuf>,
+    pub top_k: Option<usize>,
+    pub max_context_chars: usize,
+    pub max_context_tokens: Option<usize>,
+    pub min_score: Option<f64>,
+    pub stop_words: Vec<String>,
+}
+
+impl Default for Injection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            context_limit: None,
+            tokenizer: None,
+            top_k: None,
+            max_context_chars: 6000,
+            max_context_tokens: None,
+            min_score: None,
+            stop_words: "a an and are as at be by can could did do does for from has have how i in is it me my of on or our please should that the their there these this to was we what when where which who why will with would you your"
+                .split_whitespace().map(str::to_owned).collect(),
+        }
+    }
+}
+
+/// Omission preserves legacy local JSON / byte estimates. Neither explicit
+/// choice ever falls back to an estimate when a tokenizer is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenizerSource {
+    Local,
+    Remote,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Model {
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: Option<String>,
+    /// Account label for an API key in the OS password store, scoped to base_url.
+    pub api_key_keyring: Option<String>,
+    pub context_limit: Option<usize>,
+    pub tokenizer: Option<PathBuf>,
+    pub tokenizer_source: Option<TokenizerSource>,
+    pub tokenize_endpoint: Option<String>,
+    pub tokenize_field: Option<String>,
+}
+
+impl Model {
+    pub(crate) fn endpoint_url(&self, section: &str) -> Result<Url> {
+        let url = Url::parse(&self.base_url)
+            .with_context(|| format!("configure {section}.base_url with an HTTP(S) URL"))?;
+        ensure!(
+            !self.base_url.chars().any(char::is_control) && valid_url(&url),
+            "{section}.base_url must be an HTTP(S) URL without credentials, query, or fragment"
+        );
+        Ok(url)
+    }
+
+    fn validate(&self, section: &str) -> Result<()> {
+        ensure!(
+            self.api_key_env.is_none() || self.api_key_keyring.is_none(),
+            "choose only one of {section}.api_key_env and {section}.api_key_keyring"
+        );
+        if let Some(account) = &self.api_key_keyring {
+            ensure!(
+                !account.is_empty()
+                    && account.trim() == account
+                    && !account.chars().any(char::is_control),
+                "{section}.api_key_keyring must be a nonempty account name with no surrounding whitespace"
+            );
+        }
+        if let Some(name) = &self.api_key_env {
+            ensure!(
+                !name.trim().is_empty() && !name.contains(['=', '\0']),
+                "{section}.api_key_env must be an environment variable name"
+            );
+        }
+        let configured = self.tokenize_endpoint.is_some() || self.tokenize_field.is_some();
+        ensure!(
+            section != "chat"
+                || (!configured && self.tokenizer_source != Some(TokenizerSource::Remote)),
+            "remote tokenization is supported for embeddings and reranker only"
+        );
+        ensure!(
+            !configured || self.tokenizer_source.is_some(),
+            "set {section}.tokenizer_source explicitly when configuring a tokenizer endpoint or field"
+        );
+        if let Some(path) = self.tokenize_endpoint.as_deref() {
+            ensure!(
+                path.starts_with('/')
+                    && !path.starts_with("//")
+                    && path.len() > 1
+                    && !path.contains(['?', '#', '\\'])
+                    && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && !path.split('/').any(|s| matches!(s, "." | "..")),
+                "{section}.tokenize_endpoint must be a path on the model host, such as /v1/tokenize"
+            );
+        }
+        if let Some(field) = self.tokenize_field.as_deref() {
+            ensure!(
+                matches!(field, "text" | "prompt" | "content" | "input"),
+                "{section}.tokenize_field must be text, prompt, content or input"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RerankApi {
+    #[default]
+    Rerank,
+    Chat,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Reranker {
+    pub enabled: bool,
+    pub api: RerankApi,
+    pub candidates: usize,
+    pub top_k: Option<usize>,
+    pub min_score: Option<f64>,
+    #[serde(flatten)]
+    pub endpoint: Model,
+}
+
+impl Default for Reranker {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api: RerankApi::Rerank,
+            candidates: 30,
+            top_k: None,
+            min_score: None,
+            endpoint: Model::default(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            paths: Paths::default(),
+            network: Network::default(),
+            files: Files::default(),
+            chunking: Chunking::default(),
+            retrieval: Retrieval::default(),
+            injection: Injection::default(),
+            embeddings: Model::default(),
+            chat: Model::default(),
+            reranker: Reranker::default(),
+            context_limit: 32768,
+            timeout_seconds: 90,
+            embedding_batch_size: 16,
+            source: PathBuf::new(),
+        }
+    }
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            roots: vec![".".into()],
+            database: ".rust-rag/index.sqlite3".into(),
+            tokenizer: None,
+        }
+    }
+}
+
+impl Default for Files {
+    fn default() -> Self {
+        Self {
+            exclude: vec![],
+            extensions: None,
+            max_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for Chunking {
+    fn default() -> Self {
+        Self {
+            size: 1200,
+            overlap: 150,
+        }
+    }
+}
+
+impl Default for Retrieval {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Lexical,
+            top_k: 5,
+        }
+    }
+}
+
+impl Config {
+    /// Load the first matching project or per-user configuration, or an explicit override.
+    pub fn discover(explicit: Option<&Path>) -> Result<Self> {
+        let path = crate::discovery::discover(explicit)?.context(
+            "no rag.toml found. Run rust-rag init, rust-rag init --user, or specify --config",
+        )?;
+        Self::load(path)
+    }
+
+    /// Resolve file paths relative to the TOML file, independently of the caller's cwd.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = path.canonicalize().with_context(|| {
+            format!(
+                "cannot open {} (create a config with rust-rag init)",
+                path.display()
+            )
+        })?;
+        let raw = fs::read_to_string(&file)?;
+        // The default TOML diagnostic prints entire lines, which can include
+        // accidentally pasted credentials. Only include the location and reason.
+        let mut cfg: Config = toml::from_str(&raw).map_err(|e: toml::de::Error| {
+            let at = e
+                .span()
+                .map(|span| {
+                    let line = raw.as_bytes()[..span.start]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count()
+                        + 1;
+                    format!(" at line {line}")
+                })
+                .unwrap_or_default();
+            anyhow::anyhow!("invalid config {}{at}: {}", file.display(), e.message())
+        })?;
+        let dir = file.parent().context("missing config directory")?;
+        for entry in cfg
+            .paths
+            .roots
+            .iter_mut()
+            .chain(std::iter::once(&mut cfg.paths.database))
+            .chain(cfg.paths.tokenizer.iter_mut())
+            .chain(cfg.injection.tokenizer.iter_mut())
+            .chain(cfg.chat.tokenizer.iter_mut())
+            .chain(cfg.embeddings.tokenizer.iter_mut())
+            .chain(cfg.reranker.endpoint.tokenizer.iter_mut())
+        {
+            ensure!(!entry.as_os_str().is_empty(), "paths cannot be empty");
+            *entry = dir.join(&*entry);
+        }
+        cfg.source = file;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.paths.roots.is_empty(),
+            "paths.roots must include a file or directory"
+        );
+        ensure!(
+            self.files.max_bytes > 0 && self.files.max_bytes < u64::MAX,
+            "invalid files.max_bytes"
+        );
+        if let Some(exts) = &self.files.extensions {
+            ensure!(
+                !exts.is_empty()
+                    && exts
+                        .iter()
+                        .all(|e| !e.trim_start_matches('.').is_empty()
+                            && !e.contains(['/', '\\', '*'])),
+                "files.extensions must be a nonempty array of file extensions"
+            );
+        }
+        ensure!(
+            (1..=65536).contains(&self.chunking.size) && self.chunking.overlap < self.chunking.size,
+            "chunking.size must be 1..=65536 and chunking.overlap must be smaller"
+        );
+        ensure!(
+            (1..=128).contains(&self.embedding_batch_size),
+            "embedding_batch_size must be 1..=128"
+        );
+        ensure!(
+            (1..=3600).contains(&self.timeout_seconds),
+            "timeout_seconds must be 1..=3600"
+        );
+        self.top_k(self.injection.top_k)?;
+        self.top_k(Some(self.retrieval.top_k))?;
+        self.top_k(self.reranker.top_k)?;
+        ensure!(
+            (1..=200).contains(&self.reranker.candidates),
+            "reranker.candidates must be 1..=200"
+        );
+        ensure!(
+            self.reranker.min_score.is_none_or(f64::is_finite),
+            "reranker.min_score must be finite"
+        );
+        self.network.validate()?;
+        self.embeddings.validate("embeddings")?;
+        self.reranker.endpoint.validate("reranker")?;
+        self.chat.validate("chat")?;
+        for limit in [
+            Some(self.context_limit),
+            self.embeddings.context_limit,
+            self.chat.context_limit,
+            self.reranker.endpoint.context_limit,
+            self.injection.context_limit,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(limit > 0, "context_limit must be positive");
+        }
+        ensure!(
+            (1..=131072).contains(&self.injection.max_context_chars),
+            "injection.max_context_chars must be 1..=131072"
+        );
+        if let Some(limit) = self.injection.max_context_tokens {
+            ensure!(limit > 0, "injection.max_context_tokens must be positive");
+        }
+        ensure!(
+            self.injection.min_score.is_none_or(f64::is_finite),
+            "injection.min_score must be finite"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn top_k(&self, override_k: Option<usize>) -> Result<usize> {
+        let k = override_k
+            .or(self.reranker.top_k.filter(|_| self.reranker.enabled))
+            .unwrap_or(self.retrieval.top_k);
+        ensure!((1..=50).contains(&k), "top_k must be 1..=50");
+        Ok(k)
+    }
+
+    pub(crate) fn vectors(&self) -> bool {
+        self.retrieval.mode != Mode::Lexical
+    }
+
+    // Only settings affecting indexed content belong here. The chat model, key,
+    // ranking, batch size and top_k can change freely between invocations.
+    pub(crate) fn signature(&self, tokenizer: Option<&[u8]>) -> Result<String> {
+        let model = self.vectors().then(|| {
+            (
+                self.embeddings.base_url.trim_end_matches('/'),
+                &self.embeddings.model,
+            )
+        });
+        let digest = tokenizer.map(|bytes| blake3::hash(bytes).to_hex().to_string());
+        let bytes = serde_json::to_vec(&(
+            1,
+            &self.paths.roots,
+            &self.files,
+            &self.chunking,
+            digest,
+            model,
+        ))?;
+        Ok(blake3::hash(&bytes).to_hex().to_string())
+    }
+
+    pub(crate) fn tokenizer_bytes(&self) -> Result<Option<Vec<u8>>> {
+        self.paths
+            .tokenizer
+            .as_ref()
+            .map(|path| {
+                fs::read(path).with_context(|| format!("cannot read tokenizer {}", path.display()))
+            })
+            .transpose()
+    }
+}
