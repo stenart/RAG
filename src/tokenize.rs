@@ -2,19 +2,21 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Rc,
     sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use crate::{config::Model, http::Endpoint};
+use crate::{cache::Cache, config::Model, http::Endpoint};
 
 pub(crate) struct RemoteTokenizer {
     endpoint: Arc<Endpoint>,
     path: String,
     field: String,
     max_model_len: Cell<usize>,
+    cache: Option<Rc<Cache>>,
     // One instance per model and operation. Never retain the text itself.
     counts: RefCell<HashMap<blake3::Hash, usize>>,
 }
@@ -83,7 +85,7 @@ fn parse_reply(reply: &Value, text: &str) -> Result<(usize, Option<usize>)> {
 }
 
 impl RemoteTokenizer {
-    pub fn new(endpoint: Arc<Endpoint>, cfg: &Model) -> Self {
+    pub fn new(endpoint: Arc<Endpoint>, cfg: &Model, cache: Option<Rc<Cache>>) -> Self {
         Self {
             path: cfg
                 .tokenize_endpoint
@@ -94,6 +96,7 @@ impl RemoteTokenizer {
                 .clone()
                 .unwrap_or_else(|| "text".to_owned()),
             endpoint,
+            cache,
             max_model_len: Cell::new(usize::MAX),
             counts: RefCell::new(HashMap::new()),
         }
@@ -108,22 +111,36 @@ impl RemoteTokenizer {
         if let Some(&n) = self.counts.borrow().get(&key) {
             return Ok(n);
         }
-        let body = json!({"model": self.endpoint.model, (self.field.as_str()): text});
-        let reply: Value = self
-            .endpoint
-            .send(&self.path, &body)
-            .with_context(|| format!("tokenization failed for model {}", self.endpoint.model))?;
-        let (n, limit) = parse_reply(&reply, text).with_context(|| {
-            format!(
-                "invalid tokenize response for model {}",
-                self.endpoint.model
-            )
-        })?;
+        let (n, limit) = if let Some(cache) = &self.cache
+            && let Some(cached) = cache.tokens(text)?
+        {
+            cached
+        } else {
+            let reply = self.fetch(text)?;
+            if let Some(cache) = &self.cache {
+                cache.save_tokens(text, reply.0, reply.1)?;
+            }
+            reply
+        };
         if let Some(limit) = limit {
             self.max_model_len.set(self.limit().min(limit));
         }
         self.counts.borrow_mut().insert(key, n);
         Ok(n)
+    }
+
+    fn fetch(&self, text: &str) -> Result<(usize, Option<usize>)> {
+        let body = json!({"model": self.endpoint.model, (self.field.as_str()): text});
+        let reply: Value = self
+            .endpoint
+            .send(&self.path, &body)
+            .with_context(|| format!("tokenization failed for model {}", self.endpoint.model))?;
+        parse_reply(&reply, text).with_context(|| {
+            format!(
+                "invalid tokenize response for model {}",
+                self.endpoint.model
+            )
+        })
     }
 
     // Indexing may stream arbitrarily many chunks. Clear between batches only,

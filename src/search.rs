@@ -100,14 +100,15 @@ pub(crate) fn retrieve(
     query: &str,
     k: Option<usize>,
     tokenizer: Option<&[u8]>,
-    stop_words: &[String],
+    automatic_stop_words: Option<&[String]>,
 ) -> Result<Vec<Hit>> {
     let final_limit = cfg.top_k(k)?;
-    let limit = if cfg.reranker.enabled {
+    let target = if cfg.reranker.enabled {
         cfg.reranker.candidates
     } else {
         final_limit
     };
+    let limit = cfg.deduplication.pool(target);
     ensure!(!query.trim().is_empty(), "query cannot be empty");
     let mut db = store::open(&cfg.paths.database, false)?;
     let tx = db.transaction()?;
@@ -119,22 +120,27 @@ pub(crate) fn retrieve(
     );
     let mode = cfg.retrieval.mode;
     let pool = if mode == Mode::Hybrid {
-        (limit * 4).max(60)
+        (target * 4).max(60).max(limit)
     } else {
         limit
     };
     let lexical = if mode != Mode::Vector {
-        keywords(&tx, query, pool, stop_words)?
+        keywords(&tx, query, pool, automatic_stop_words.unwrap_or_default())?
     } else {
         vec![]
     };
-    let semantic = if cfg.vectors() && meta.dimension.is_some() {
+    let mut semantic = if cfg.vectors() && meta.dimension.is_some() {
         let remote = Remote::new(cfg, &cfg.embeddings, "embeddings")?;
         let vectors = remote.embed(&[query], &mut meta.dimension)?;
         nearest(&tx, &vectors[0], pool)?
     } else {
         vec![]
     };
+    // Apply the cosine threshold *before* fusion. A low-confidence vector
+    // match can't earn a rank boost, but a lexical match remains eligible.
+    if automatic_stop_words.is_some() && cfg.adaptive.enabled && cfg.adaptive.min_cosine > -1.0 {
+        semantic.retain(|&(_, score)| score >= cfg.adaptive.min_cosine);
+    }
     let candidates = match mode {
         Mode::Hybrid => fuse(lexical, semantic, limit),
         Mode::Lexical => lexical,
@@ -144,28 +150,45 @@ pub(crate) fn retrieve(
         "SELECT f.path, c.location, c.start_line, c.end_line, c.text
          FROM chunks c JOIN files f ON f.id = c.file_id WHERE c.id = ?1",
     )?;
-    let hits = candidates
-        .into_iter()
-        .enumerate()
-        .map(|(i, (id, score))| {
-            Ok(stmt.query_row([id], |r| {
-                Ok(Hit {
-                    id: i + 1,
-                    score,
-                    path: r.get(0)?,
-                    location: r.get(1)?,
-                    start_line: r.get(2)?,
-                    end_line: r.get(3)?,
-                    text: r.get(4)?,
-                })
-            })?)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut distinct = cfg.deduplication.distinct();
+    let mut diverse = cfg.deduplication.diverse();
+    let mut hits = Vec::new();
+    for (id, score) in candidates {
+        let hit = stmt.query_row([id], |r| {
+            Ok(Hit {
+                id: hits.len() + 1,
+                score,
+                path: r.get(0)?,
+                location: r.get(1)?,
+                start_line: r.get(2)?,
+                end_line: r.get(3)?,
+                text: r.get(4)?,
+            })
+        })?;
+        // Don't submit copies to the reranker. For similar but nonidentical
+        // passages, let the final scorer decide which citation survives.
+        if distinct(&hit.text) && (cfg.reranker.enabled || diverse(&hit.text)) {
+            hits.push(hit);
+            if hits.len() == target {
+                break;
+            }
+        }
+    }
     drop(stmt);
     drop(tx);
     if cfg.reranker.enabled && !hits.is_empty() {
-        crate::rerank::rerank(cfg, query, hits, final_limit)
-    } else {
-        Ok(hits)
+        hits = crate::rerank::rerank(cfg, query, hits, target)?;
+        let mut selected = Vec::new();
+        for mut hit in hits {
+            if diverse(&hit.text) {
+                hit.id = selected.len() + 1;
+                selected.push(hit);
+                if selected.len() == final_limit {
+                    break;
+                }
+            }
+        }
+        hits = selected;
     }
+    Ok(hits)
 }

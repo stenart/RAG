@@ -6,8 +6,8 @@ The index persists across sessions. The plugin does not write conversations to t
 
 ## Install or upgrade
 
-1. [Install the Rust CLI](../README.md) and check `rust-rag --version`. Use the **0.5.0 CLI and plugin** together for automatic configuration discovery. Previous indexes work with unchanged indexing settings.
-2. Use `rust-rag config-path` to check the selected file. If needed, use `rust-rag init` for a project or `rust-rag init --user` for a shared configuration. Review the roots, exclusions, retrieval mode and providers. Preview with `rust-rag index --dry-run`, then run `rust-rag index`.
+1. [Install the Rust CLI](../README.md) and check `rust-rag --version`. Use the **0.6.0 CLI and plugin** together for automatic discovery and project trust checks. Previous indexes work with unchanged indexing settings.
+2. Use `rust-rag config-path` to check the selected file. If needed, use `rust-rag init` for a project or `rust-rag init --user` for a shared configuration. Review the roots, exclusions, retrieval mode, providers and credential names. For an automatically selected project file run `rust-rag trust grant`. Check `rust-rag doctor`. Preview with `rust-rag index --dry-run`, then run `rust-rag index`.
 3. Install or replace the plugin in that project. OpenCode discovers the file and installs its plugin SDK at startup.
 
    ```sh
@@ -19,7 +19,9 @@ The index persists across sessions. The plugin does not write conversations to t
 
 ## Configuration and credentials
 
-OpenCode first checks `RUST_RAG_CONFIG`, then the project's `rag.toml`. Otherwise it asks the Rust CLI for the [platform user configuration](../README.md#configuration-discovery). It uses the project worktree root as its working directory, or the project directory outside Git. The plugin selects the file at startup for automatic retrieval, prompt fitting and manual tools. Restart OpenCode when changing paths or adding a new configuration. Edits to the selected file apply on subsequent calls. A missing explicit override never selects a different file.
+OpenCode first checks `RUST_RAG_CONFIG`, then the project's `rag.toml`. Otherwise it asks the Rust CLI for the [platform user configuration](../README.md#configuration-discovery). It uses the project worktree root as its working directory, or the project directory outside Git. On Windows, the default executable lookup uses absolute PATH entries to avoid running a same-named executable from the checkout. The plugin selects the file at startup for automatic retrieval, prompt fitting and manual tools. Restart OpenCode when changing paths or adding a new configuration. Edits to the selected file apply on subsequent calls. A missing explicit override never selects a different file.
+
+For a [project configuration](../README.md#project-trust), the plugin checks the grant on use and passes `--require-trust` to the CLI. After an edit, review the file and run `rust-rag trust grant` again. Use `rust-rag trust status` to check or `rust-rag trust revoke` to withdraw approval. A missing grant disables automatic retrieval, Rust prompt fitting and manual RAG operations for that project. Ordinary OpenCode conversations can continue. The plugin cannot grant approval through a RAG tool.
 
 A shared user configuration can add references to conversations in any project where this plugin is active. Check its document roots and providers. Set `RUST_RAG_CONFIG` to a trusted absolute path if you want to bypass project-level configuration.
 
@@ -44,7 +46,7 @@ For a **final request check**, select an OpenCode provider using `@ai-sdk/openai
 }
 ```
 
-With a config present, the plugin wraps only the compatible provider's request function. It runs the local `rust-rag fit` command before forwarding each chat completion, including tool rounds and requests without retrieved references. The command receives the prompt-bearing fields over stdin, including system instructions, conversation history, the current question, tool definitions and results. It receives no request headers or provider credentials. It neither contacts model servers nor accesses the index.
+With a trusted config present, the plugin wraps only the compatible provider's request function. For a project file, the message hook gives this wrapper a temporary identifier. The wrapper inserts the matching excerpt only for the same session, turn and approved configuration revision. A stale identifier is removed before sending. It runs the local `rust-rag fit` command before forwarding each chat completion, including tool rounds and requests without retrieved references. The command receives the prompt-bearing fields over stdin, including system instructions, conversation history, the current question, tool definitions and results. It receives no request headers or provider credentials. It neither contacts model servers nor accesses the index.
 
 If the full prompt exceeds the window, Rust measures the prompt without the matching RAG part. It fits the highest-ranked excerpts into the remaining space and checks the final result again. It can shorten the last excerpt or omit all references. The user question, other messages and tools stay intact. If the underlying prompt is already too large or cannot be verified, the plugin returns a local HTTP 400 before sending it. Compact the chat, shorten tool outputs or check the window and tokenizer. The plugin removes `max_tokens` and `max_completion_tokens` from these requests. The server controls generation within the shared window.
 
@@ -56,7 +58,7 @@ If the full prompt exceeds the window, Rust measures the prompt without the matc
 
 Set `tokenizer_source = "remote"` in `[embeddings]`, `[reranker]` or both to call each model's `/v1/tokenize` endpoint before sending it retrieval requests. Set `tokenizer_source = "local"` to require a local tokenizer JSON. See [model settings and supported replies](../README.md#tokenization-for-embeddings-and-reranking).
 
-The final OpenCode prompt check stays local. Remote counting can add several requests per lookup, especially for reranking. If automatic lookup exceeds the default five seconds, tune `RUST_RAG_INJECT_TIMEOUT_MS` or reduce `reranker.candidates`. A failed lookup omits automatic references.
+The final OpenCode prompt check stays local. Remote counting can add several requests per lookup, especially for reranking. To reuse counts and query embeddings across sessions, enable the [optional persistent cache](../README.md#persistent-model-cache). The cache stores unencrypted vectors and counts, without raw questions or passages. If automatic lookup exceeds the default five seconds, tune `RUST_RAG_INJECT_TIMEOUT_MS` or reduce `reranker.candidates`. A failed lookup omits automatic references.
 
 ## Optional reranking
 
@@ -89,6 +91,8 @@ The RAG block ceilings include the reference instructions, file names, locations
 
 With reranking enabled, thresholds apply to reranker scores. Without reranking, score scales differ by retrieval mode. The example `0.4` is suitable for trying cosine similarity in `vector` mode. Hybrid reciprocal rank scores are typically below 0.033. Lexical BM25 scores depend on the corpus. Start without a threshold and inspect scores before setting one.
 
+[Adaptive retrieval and deduplication](../README.md#adaptive-retrieval-and-deduplication) are enabled by default. Simple greetings can skip automatic lookups. Weak matches and repeated passages can reduce the number of injected chunks. Tune `[adaptive]` for automatic requests and `[deduplication]` for both automatic and manual retrieval.
+
 ### Preview the initial block
 
 From the same project and environment used by OpenCode, run the following.
@@ -98,7 +102,7 @@ printf '%s' 'How do we roll back a release?' | rust-rag context
 printf '%s' 'What is the retry policy?' | rust-rag --json context
 ```
 
-The JSON response contains `context` and the initial number of `chunks`. The plugin can shrink this further once the rest of the prompt is available. For an empty result, check `rust-rag status`, try `rust-rag search` and review the limits. A missing index, invalid tokenizer or endpoint error is reported by the CLI. If lookup fails or times out, the plugin skips references. The final request check still applies. It writes a generic warning to OpenCode's log without recording the prompt or provider error.
+The JSON response contains `context`, the initial number of `chunks` and a `skip_reason` for empty results. The plugin can shrink this further once the rest of the prompt is available. For an empty result, check `rust-rag status`, try `rust-rag search` and review the limits. A missing index, invalid tokenizer or endpoint error is reported by the CLI. If lookup fails or times out, the plugin skips references. The final request check still applies. It writes a generic warning to OpenCode's log without recording the prompt or provider error.
 
 ### What gets sent
 
@@ -126,7 +130,7 @@ Set these variables before starting OpenCode.
 | --- | --- | --- |
 | `RUST_RAG_INJECT` | unset | Set to `0` to skip automatic lookups entirely, regardless of TOML. |
 | `RUST_RAG_INJECT_TIMEOUT_MS` | `5000` | Timeout per automatic lookup or final window check in milliseconds, from 1 to 120,000. |
-| `RUST_RAG_BIN` | `rust-rag` | Executable on PATH or an absolute path, without extra arguments. |
+| `RUST_RAG_BIN` | `rust-rag` | Executable on PATH or an absolute path, without extra arguments. Prefer an absolute path outside the project, particularly on Windows. |
 | `RUST_RAG_CONFIG` | Project, then user config | Absolute config path or one relative to the Git worktree root, falling back to OpenCode's project directory outside Git. |
 | `RUST_RAG_DB` | TOML setting | Override the index path, relative to the project root or absolute. |
 | `RUST_RAG_TOKENIZER` | TOML setting | Override the shared tokenizer JSON path, relative to the project root or absolute. |
@@ -144,4 +148,4 @@ npm run typecheck
 npm test
 ```
 
-With `opencode` and `rust-rag` on PATH on Linux, run `npm run test:opencode`. A loopback model server checks the first provider request without tool calls, a smaller reference block after a large tool result, the absence of output caps, and tool-only mode with all four manual tools. OpenCode may need network access to install its SDK. Tested with OpenCode 1.19.6. The message transform API is experimental.
+With `opencode` and `rust-rag` on PATH on Linux, run `npm run test:opencode`. Loopback model servers check user and project discovery, approval, a skipped greeting, the first provider request without tool calls, a smaller reference block after a large tool result, the absence of output caps, and tool-only mode with all four manual tools. OpenCode may need network access to install its SDK. Tested with OpenCode 1.19.6. The message transform API is experimental.

@@ -45,16 +45,22 @@ fn supported(cfg: &Config, path: &Path) -> bool {
         )
 }
 
-pub(crate) fn discover(cfg: &Config) -> Result<Plan> {
+pub(crate) fn exclusions(cfg: &Config) -> Result<globset::GlobSet> {
     let mut builder = GlobSetBuilder::new();
     for pattern in &cfg.files.exclude {
         builder.add(GlobBuilder::new(pattern).literal_separator(true).build()?);
     }
-    let excludes = builder.build()?;
+    Ok(builder.build()?)
+}
+
+pub(crate) fn discover(cfg: &Config) -> Result<Plan> {
+    let excludes = exclusions(cfg)?;
     let mut files = BTreeSet::new();
     let mut oversized = BTreeSet::new();
     let mut reserved = vec![cfg.source.clone()];
-    for path in std::iter::once(&cfg.paths.database)
+    let cache = crate::cache::path(cfg);
+    for path in [&cfg.paths.database, &cache]
+        .into_iter()
         .chain(cfg.paths.tokenizer.iter())
         .chain(cfg.injection.tokenizer.iter())
         .chain(cfg.embeddings.tokenizer.iter())

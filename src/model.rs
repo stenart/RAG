@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, de::DeserializeOwned};
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::{
     Config, Hit,
     budget::{Window, fitting_prefix},
+    cache::Cache,
     config::{Model, TokenizerSource},
     http::Endpoint,
     tokenize::RemoteTokenizer,
@@ -15,6 +16,7 @@ use crate::{
 pub(crate) struct Remote {
     endpoint: Arc<Endpoint>,
     window: Window,
+    cache: Option<Rc<Cache>>,
 }
 
 #[derive(Deserialize)]
@@ -45,11 +47,23 @@ struct Message {
 
 impl Remote {
     pub fn new(settings: &Config, cfg: &Model, section: &str) -> Result<Self> {
+        Self::open(settings, cfg, section, false)
+    }
+
+    pub fn for_index(settings: &Config, rebuild: bool) -> Result<Self> {
+        Self::open(settings, &settings.embeddings, "embeddings", rebuild)
+    }
+
+    fn open(settings: &Config, cfg: &Model, section: &str, rebuild: bool) -> Result<Self> {
         let endpoint = Arc::new(Endpoint::new(settings, cfg, section)?);
-        let window = if cfg.tokenizer_source == Some(TokenizerSource::Remote) {
+        let remote_tokens = cfg.tokenizer_source == Some(TokenizerSource::Remote);
+        let cache = (settings.cache.enabled && (section == "embeddings" || remote_tokens))
+            .then(|| Cache::new(settings, cfg, &endpoint, section, rebuild).map(Rc::new))
+            .transpose()?;
+        let window = if remote_tokens {
             Window::remote(
                 cfg.context_limit.unwrap_or(settings.context_limit),
-                RemoteTokenizer::new(endpoint.clone(), cfg),
+                RemoteTokenizer::new(endpoint.clone(), cfg, cache.clone()),
             )
         } else {
             // Resolve after CLI and environment path overrides have been applied.
@@ -61,7 +75,11 @@ impl Remote {
             );
             Window::new(settings, cfg.context_limit, cfg.tokenizer.as_deref())?
         };
-        Ok(Self { endpoint, window })
+        Ok(Self {
+            endpoint,
+            window,
+            cache,
+        })
     }
 
     pub(crate) fn fits(&self, route: &str, body: &Value) -> Result<bool> {
@@ -94,17 +112,47 @@ impl Remote {
                 "embedding context limit exceeded ({size} > {limit}). Shorten the query or reduce chunking.size"
             );
         }
-        let mut vectors = Vec::with_capacity(inputs.len());
+        // Check the entire batch against the current window before using any
+        // cache hit. Preserve original positions when hits interleave with misses.
+        let mut vectors = vec![vec![]; inputs.len()];
+        let mut missing = vec![];
+        let mut seen = HashMap::new();
+        let mut duplicates = vec![];
+        for (i, &text) in inputs.iter().enumerate() {
+            if let Some(cache) = &self.cache {
+                if let Some(previous) = seen.insert(text, i) {
+                    duplicates.push((i, previous));
+                    continue;
+                }
+                if let Some(vector) = cache.embedding(text, *dimension)? {
+                    *dimension = Some(vector.len());
+                    vectors[i] = vector;
+                    continue;
+                }
+            }
+            missing.push(i);
+        }
         let mut first = 0;
-        while first < inputs.len() {
+        while first < missing.len() {
             let mut end = first;
             let mut remaining = limit;
-            while end < inputs.len() && costs[end] <= remaining {
-                remaining -= costs[end];
+            while end < missing.len() && costs[missing[end]] <= remaining {
+                remaining -= costs[missing[end]];
                 end += 1;
             }
-            vectors.extend(self.embed_batch(&inputs[first..end], dimension)?);
+            let batch = &missing[first..end];
+            let texts: Vec<_> = batch.iter().map(|&i| inputs[i]).collect();
+            let values = self.embed_batch(&texts, dimension)?;
+            if let Some(cache) = &self.cache {
+                cache.save_embeddings(&texts, &values)?;
+            }
+            for (&i, vector) in batch.iter().zip(values) {
+                vectors[i] = vector;
+            }
             first = end;
+        }
+        for (i, previous) in duplicates {
+            vectors[i] = vectors[previous].clone();
         }
         Ok(vectors)
     }

@@ -51,6 +51,14 @@ impl Endpoint {
         self.base.path().trim_end_matches('/')
     }
 
+    /// Partition cache lookups across authenticated clients. Only a combined
+    /// request digest reaches disk, never the credential or its standalone hash.
+    pub(crate) fn scope_key(&self, hasher: &mut blake3::Hasher) {
+        if let Some(key) = &self.key {
+            hasher.update(blake3::hash(key.as_bytes()).as_bytes());
+        }
+    }
+
     pub fn send<T: DeserializeOwned>(&self, route: &str, body: &Value) -> Result<T> {
         // Set only the path, so the model key cannot be redirected to another origin.
         let mut url = self.base.clone();

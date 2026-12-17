@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { statSync } from "node:fs"
-import { isAbsolute, parse, resolve } from "node:path"
+import { delimiter, isAbsolute, parse, resolve } from "node:path"
 import { promisify } from "node:util"
 import { tool, type Hooks, type Plugin } from "@opencode-ai/plugin"
 
@@ -43,40 +43,77 @@ function configured(path: string | null): path is string {
   try { return path !== null && statSync(path).isFile() } catch { return false }
 }
 
-// Pin one config for this project. The CLI owns platform-specific discovery.
-async function findConfig(cwd: string, binary: string): Promise<string | null> {
-  const override = process.env.RUST_RAG_CONFIG
-  if (override !== undefined) return override.trim() ? resolve(cwd, override) : null
-  const local = resolve(cwd, "rag.toml")
-  if (configured(local)) return local
+// Windows executable lookup can try the checkout before PATH. Resolve the
+// default executable from absolute PATH entries before the first trust probe.
+function findBinary() {
+  if (process.env.RUST_RAG_BIN) return process.env.RUST_RAG_BIN
+  if (process.platform !== "win32") return "rust-rag"
+  const path = process.env.PATH ?? process.env.Path ?? ""
+  for (const entry of path.split(delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, "$1")
+    if (!isAbsolute(dir)) continue
+    const candidate = resolve(dir, "rust-rag.exe")
+    if (configured(candidate)) return candidate
+  }
+  return ""
+}
+
+// Read-only metadata probes never receive a prompt or expose CLI diagnostics.
+async function probe(cwd: string, binary: string, argv: string[], signal?: AbortSignal) {
   try {
-    const request = run(binary, ["--json", "config-path"], {
-      cwd, timeout: 3000, killSignal: "SIGKILL", windowsHide: true, maxBuffer: 128 * 1024,
+    const request = run(binary, argv, {
+      cwd, signal, timeout: 3000, killSignal: "SIGKILL", windowsHide: true, maxBuffer: 128 * 1024,
     })
     request.child.stdin?.end()
-    const path = JSON.parse((await request).stdout)?.config
-    if (typeof path === "string" && isAbsolute(path) && configured(path)) return path
+    return JSON.parse((await request).stdout)
   } catch {
-    // Keep OpenCode usable without a working CLI. Never log subprocess output.
+    signal?.throwIfAborted()
+    return null
   }
-  return null
+}
+
+// Pin both the path and its provenance. Passing a discovered project path
+// back to the CLI must never turn it into a user-selected override.
+async function findConfig(cwd: string, binary: string) {
+  const override = process.env.RUST_RAG_CONFIG
+  if (override !== undefined) return override.trim() ? { path: resolve(cwd, override), requiresTrust: false } : null
+  const local = resolve(cwd, "rag.toml")
+  if (configured(local)) return { path: local, requiresTrust: true }
+  const result = await probe(cwd, binary, ["--json", "config-path"])
+  const path = result?.config
+  if (typeof path !== "string" || !isAbsolute(path) || !configured(path) ||
+      typeof result.requires_trust !== "boolean") return null
+  return { path, requiresTrust: result.requires_trust || resolve(path) === local }
 }
 
 const RustRag: Plugin = async ({ directory, worktree, client }) => {
   // OpenCode uses the filesystem root as the worktree outside version control.
   const cwd = worktree && worktree !== parse(worktree).root ? worktree : directory
-  const binary = process.env.RUST_RAG_BIN || "rust-rag"
-  const config = await findConfig(cwd, binary)
+  const binary = findBinary()
+  const selected = binary ? await findConfig(cwd, binary) : null
+  const config = selected?.path ?? null
+  const flags = selected ? ["--config", selected.path, ...(selected.requiresTrust ? ["--require-trust"] : []), "--json"] : []
   const inject = process.env.RUST_RAG_INJECT !== "0"
   const ms = Number(process.env.RUST_RAG_INJECT_TIMEOUT_MS)
   const timeout = Number.isInteger(ms) && ms > 0 && ms <= 120_000 ? ms : 5000
 
   // OpenCode can rerun the transform after every tool result. Share the in-flight
   // lookup and the completed result only for the same session, turn and question.
-  const turns = new Map<string, { key: string; result: Promise<string>; system?: string }>()
+  const marker = `rust-rag-internal-${randomUUID()}-`
+  const turns = new Map<string, { key: string; revision: string; token: string; result: Promise<string>; system?: string }>()
   const wrapped = new Set<string>()
   const limits = new Map<string, number>()
   const tools = new Map<string, object>()
+
+  // The probe avoids sending prompts to a disabled project. Rust verifies the
+  // grant again inside each command, so a change after this check cannot bypass it.
+  async function approvedRevision(signal?: AbortSignal): Promise<string | null> {
+    if (!configured(config)) return null
+    if (!selected?.requiresTrust) return "user"
+    const status = await probe(cwd, binary, [...flags, "trust", "status"], signal)
+    return status?.trusted === true && typeof status.revision === "string" && /^[a-f0-9]{64}$/i.test(status.revision)
+      ? status.revision : null
+  }
 
   function rememberLimit(provider: string, model: string, limit?: number) {
     if (limit && Number.isSafeInteger(limit) && limit > 0) limits.set(provider + "/" + model, limit)
@@ -85,7 +122,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
   async function readJson(command: "context" | "fit", body: string, signal?: AbortSignal) {
     if (!config) throw new Error("Missing Rust RAG configuration")
     if (Buffer.byteLength(body) > inputLimit) throw new RangeError()
-    const request = run(binary, ["--config", config, "--json", command], {
+    const request = run(binary, [...flags, command], {
       cwd, timeout, signal, killSignal: "SIGKILL", windowsHide: true, maxBuffer: 32 * 1024 * 1024,
     })
     // Keep prompts out of process listings. An early CLI exit may close stdin.
@@ -112,23 +149,52 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
   function guarded(provider: string, send: typeof fetch): typeof fetch {
     return async (input, init) => {
       const url = input instanceof Request ? input.url : String(input)
-      if (!/\/chat\/completions\/?(?:[?#]|$)/.test(url) || !configured(config)) return send(input, init)
+      const marked = typeof init?.body === "string" && init.body.includes(marker)
+      if (!/\/chat\/completions\/?(?:[?#]|$)/.test(url)) {
+        return marked ? blocked("Unexpected provider endpoint.") : send(input, init)
+      }
+      const signal = init?.signal ?? undefined
+      const revision = await approvedRevision(signal)
+      if (!revision && !marked) return send(input, init)
       let body: string
       try {
         if (typeof init?.body !== "string") throw new Error("expected JSON request")
         if (Buffer.byteLength(init.body) > inputLimit) throw new RangeError()
         const payload = JSON.parse(init.body)
         const sid = new Headers(init.headers).get("x-opencode-session-id")
-        const reference = sid ? await turns.get(sid)?.result : undefined
-        const content = payload.messages.findLast((m: { role: string }) => m.role === "user")?.content
-        const match = reference && Array.isArray(content) && content[0]?.text === reference
+        const turn = sid ? turns.get(sid) : undefined
+        const latest = payload.messages.findLast((m: { role: string }) => m.role === "user")
+        let reference: string | undefined
+        let original: string | undefined
+        if (marked) {
+          // Remove all our handles, including stale history and retried requests.
+          // Only the current turn may redeem one, against the same approved file.
+          const token = latest?.content?.[0]?.text
+          for (const msg of payload.messages) {
+            if (msg.role !== "user" || !Array.isArray(msg.content)) continue
+            msg.content = msg.content.filter((part: { text?: string }) => !part.text?.startsWith(marker))
+          }
+          original = JSON.stringify(payload)
+          if (original.includes(marker)) return blocked("Unexpected reference format.")
+          if (!revision) return send(input, { ...init, body: original })
+          if (turn && turn.token === token && turn.revision === revision) {
+            reference = await turn.result
+            latest.content.unshift({ type: "text", text: reference })
+          }
+        } else if (!selected?.requiresTrust && turn) {
+          const text = await turn.result
+          if (Array.isArray(latest?.content) && latest.content[0]?.text === text) reference = text
+        }
         const prompt = Object.fromEntries(promptFields.map(k => [k, payload[k]]))
         const limit = limits.get(provider + "/" + payload.model)
-        const result = await fit(prompt, limit, match ? reference : undefined, init.signal ?? undefined)
+        const result = await fit(prompt, limit, reference, signal)
         payload.messages = result.messages
         delete payload.max_tokens
         delete payload.max_completion_tokens
         body = JSON.stringify(payload)
+        if (original && reference && (await approvedRevision(signal) !== revision || turns.get(sid!) !== turn)) {
+          body = original
+        }
       } catch (error) {
         init?.signal?.throwIfAborted()
         // Child errors can contain private text. Only expose fixed diagnostics.
@@ -165,7 +231,10 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
     if (!configured(config)) {
       throw new Error("No usable Rust RAG config. Check rust-rag config-path and RUST_RAG_CONFIG, then restart OpenCode.")
     }
-    const argv = ["--config", config, "--json", command]
+    if (!await approvedRevision(signal)) {
+      throw new Error("Project trust could not be verified. Ask the user to review rag.toml and check rust-rag trust status in their terminal.")
+    }
+    const argv = [...flags, command]
     if (input?.top_k !== undefined) argv.push("--top-k", String(input.top_k))
     if (input) argv.push("--", input.query)
 
@@ -186,6 +255,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       if (e.code === "ENOENT") throw new Error("Cannot start rust-rag. Check RUST_RAG_BIN and the project path.")
       if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new Error("rust-rag output exceeded 1 MiB. Try fewer passages.")
       if (e.killed) throw new Error(`rust-rag ${command} timed out or was terminated.`)
+      if (selected?.requiresTrust) throw new Error(`rust-rag ${command} failed. Check project trust and configuration in a terminal.`)
       const reason = e.stderr?.trim().slice(0, 4096) || `exit code ${e.code ?? "unknown"}`
       throw new Error(`rust-rag ${command} failed. ${reason}`)
     }
@@ -235,7 +305,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
         const parts = message.parts.filter(p => !(p.type === "text" && p.synthetic && p.metadata?.rustRagContext))
         if (parts.length !== message.parts.length) messages[i] = { ...message, parts }
       }
-      if (!inject || latest < 0 || !configured(config)) return
+      if (!inject || latest < 0) return
       const message = messages[latest]
       if (message.info.role !== "user") return
       const query = message.parts
@@ -243,18 +313,26 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
         .join("\n").trim()
       if (!query) return
       const { id, sessionID } = message.info
+      const revision = await approvedRevision()
+      if (!revision) {
+        turns.delete(sessionID)
+        return
+      }
       const key = id + ":" + createHash("sha256").update(query).digest("hex")
       let turn = turns.get(sessionID)
-      if (!turn || turn.key !== key) {
-        turn = { key, result: retrieve(query) }
+      if (!turn || turn.key !== key || turn.revision !== revision) {
+        turn = { key, revision, token: marker + randomUUID(), result: retrieve(query) }
         turns.delete(sessionID)
         turns.set(sessionID, turn)
         if (turns.size > 16) turns.delete(turns.keys().next().value!)
       }
       let text = await turn.result
-      if (!text) return
+      if (!text || turns.get(sessionID) !== turn) return
       const { providerID, modelID } = message.info.model
-      if (!wrapped.has(providerID)) {
+      if (wrapped.has(providerID)) {
+        // Defer project excerpts until the provider's final trust check.
+        if (selected?.requiresTrust) text = turn.token
+      } else {
         try {
           const history = messages.map(project)
           const current = history[latest]
@@ -265,6 +343,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
           if (!result.chunks) return
           text = result.messages[history.indexOf(current)]?.content?.[0]?.text
           if (typeof text !== "string" || !text) return
+          if (selected?.requiresTrust && (await approvedRevision() !== revision || turns.get(sessionID) !== turn)) return
         } catch {
           return // No access to this provider's final payload. Omit unverified references.
         }

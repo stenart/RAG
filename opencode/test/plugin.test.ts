@@ -15,7 +15,8 @@ async function setup(t: TestContext, enableIndex = false) {
   // The executable captures the exact argument vector on the other side of execFile.
   await writeFile(binary, `#!/usr/bin/env node
 const argv = process.argv.slice(2)
-switch (argv.at(-1)) {
+if (argv.at(-2) === "trust") console.log(JSON.stringify({trusted:true, revision:"b".repeat(64)}))
+else switch (argv.at(-1)) {
   case "fail": console.error("index missing"); process.exit(1)
   case "invalid": console.log("invalid JSON"); break
   case "oversized": console.log("a".repeat(1024 * 1024)); break
@@ -65,7 +66,7 @@ const unix = { skip: process.platform === "win32" }
 test("preserves arbitrary queries, project cwd, -- separator, and top-k defaults", unix, async (t) => {
   const { tools, context, directory } = await setup(t)
   const query = "--config 'injected.toml' $(echo hello) *; \nλ"
-  const flags = ["--config", join(directory, "rag.toml"), "--json"]
+  const flags = ["--config", join(directory, "rag.toml"), "--require-trust", "--json"]
   for (const [command, options, expected] of [
     ["status", {}, []],
     ["ask", { query }, ["--", query]],
@@ -83,11 +84,18 @@ test("opt-in indexing resolves config in a non-Git project", unix, async (t) => 
 })
 
 test("bounds output, handles malformed responses and surfaces stderr without argv", unix, async (t) => {
-  const { tools, context } = await setup(t)
+  const { tools, context } = await setup(t, true)
   const search = (query: string) => tools.rag_search.execute({ query }, context)
   await assert.rejects(search("fail"), { message: "rust-rag search failed. index missing" })
   await assert.rejects(search("invalid"), /Expected JSON/)
   await assert.rejects(search("oversized"), /exceeded 1 MiB/)
+})
+
+test("project command failures do not expose diagnostics after the trust check", unix, async t => {
+  const { tools, context } = await setup(t)
+  await assert.rejects(tools.rag_search.execute({ query: "fail" }, context), {
+    message: "rust-rag search failed. Check project trust and configuration in a terminal.",
+  })
 })
 
 test("aborted requests stop before invoking the subprocess", async (t) => {

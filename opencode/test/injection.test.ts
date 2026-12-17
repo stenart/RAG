@@ -24,7 +24,7 @@ function reference(message: Message) {
 }
 
 // A mock CLI lets us see which inputs leave the plugin and how often.
-async function setup(t: TestContext, overrides: Record<string, string> = {}) {
+async function setup(t: TestContext, overrides: Record<string, string> = {}, project = false) {
   const cwd = await mkdtemp(join(tmpdir(), "rust rag injection "))
   t.after(() => rm(cwd, { force: true, recursive: true }))
   const binary = join(cwd, "mock CLI.cjs")
@@ -34,9 +34,18 @@ async function setup(t: TestContext, overrides: Record<string, string> = {}) {
   await writeFile(calls, "")
   await writeFile(binary, `#!/usr/bin/env node
 const fs = require("node:fs")
+const config = fs.readFileSync("rag.toml", "utf8")
+const approved = config.startsWith("approved")
+if (process.argv.at(-2) === "trust") {
+  const revision = config === "approved" ? "a".repeat(64) : "b".repeat(64)
+  console.log(JSON.stringify({trusted: approved, revision: approved ? revision : null}))
+  return
+}
+if (approved && !process.argv.includes("--require-trust")) process.exit(1)
 const question = fs.readFileSync(0, "utf8")
 if (process.argv.at(-1) === "fit") {
   const { prompt, context_limit, reference } = JSON.parse(question)
+  if (question.includes("revoke-during-fit")) fs.writeFileSync("rag.toml", "revoked")
   fs.appendFileSync("calls.jsonl", JSON.stringify({fit:JSON.parse(question)}) + "\\n")
   if (question.includes("over-budget")) { console.error("context limit exceeded private diagnostic"); process.exit(1) }
   if (question.includes("malformed")) { console.log("{}"); return }
@@ -60,6 +69,7 @@ switch (question) {
   try {
     process.env = { ...saved, RUST_RAG_BIN: binary, RUST_RAG_CONFIG: config,
       RUST_RAG_INJECT: "1", RUST_RAG_INJECT_TIMEOUT_MS: "5000", ...overrides }
+    if (project) delete process.env.RUST_RAG_CONFIG
     const hooks = await RustRag({
       directory: cwd, worktree: cwd,
       client: { app: { log: async (entry: unknown) => { logs.push(entry) } } },
@@ -221,6 +231,50 @@ test("disabled retrieval still blocks excessive or unverified requests before tr
   await rm(config)
   assert.equal((await post([{ role: "user", content: "malformed" }])).status, 200)
   assert.equal(outbound.length, 1)
+})
+
+test("the provider only sends references for the same approved turn and revision", unix, async t => {
+  const { hooks, config, run, calls, fits } = await setup(t, {}, true)
+  const { post, outbound } = await transport(hooks)
+  const prompt = { type: "text", text: "question" }
+  assert.deepEqual(await run([user(prompt.text)]), [user(prompt.text)])
+  await post([{ role: "user", content: [prompt] }])
+  assert.deepEqual(await calls(), [])
+  assert.deepEqual(await fits(), [])
+
+  await writeFile(config, "approved")
+  const [message] = await run([user(prompt.text)])
+  const text = reference(message)[0]
+  assert.ok(text && !text.includes("Reference for question"))
+  const messages = [{ role: "user", content: [{ type: "text", text }, prompt] }]
+  const latest = () => JSON.parse(String(outbound.at(-1)?.body)).messages
+  const original = [{ role: "user", content: [prompt] }]
+  assert.equal((await post(messages)).status, 200)
+  assert.equal(latest()[0].content[0].text, "Reference for question")
+  assert.equal((await fits()).length, 1)
+
+  // An edit and a fresh approval can both happen between provider calls.
+  await writeFile(config, "approved-again")
+  assert.equal((await post(messages)).status, 200)
+  assert.deepEqual(latest(), original)
+  const [fresh] = await run([user(prompt.text)])
+  assert.equal((await calls()).length, 2)
+  messages[0].content[0].text = reference(fresh)[0]
+  assert.notEqual(messages[0].content[0].text, text)
+  await post(messages, "other")
+  assert.deepEqual(latest(), original)
+  await post([...messages, { role: "tool", content: "revoke-during-fit" }])
+  assert.deepEqual(latest()[0], original[0])
+
+  const count = (await fits()).length
+  await run([user(prompt.text)]) // invalidate the cached turn before a retry
+  await post(messages)
+  assert.deepEqual(latest(), original)
+  await rm(config)
+  await post(messages)
+  assert.deepEqual(latest(), original)
+  assert.equal((await fits()).length, count)
+  assert.doesNotMatch(JSON.stringify([outbound, await fits()]), /rust-rag-internal-/)
 })
 
 test("other providers project history, resize locally and omit unverified references", unix, async t => {

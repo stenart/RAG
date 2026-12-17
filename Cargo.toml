@@ -1,6 +1,6 @@
 [package]
 name = "rust-rag"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.91"
 description = "Local document search and grounded answers for the terminal and OpenCode"
@@ -21,11 +21,11 @@ rpassword = "7.5"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 toml = "0.9"
 zeroize = "1"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-tempfile = "3"
 tiny_http = "0.12"

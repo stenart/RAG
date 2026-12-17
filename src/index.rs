@@ -73,7 +73,7 @@ pub(crate) fn refresh(cfg: &Config, rebuild: bool, skip_errors: bool) -> Result<
     let plan = scan::discover(cfg)?;
     let remote = cfg
         .vectors()
-        .then(|| Remote::new(cfg, &cfg.embeddings, "embeddings"))
+        .then(|| Remote::for_index(cfg, rebuild))
         .transpose()?;
     let mut db = store::open(&cfg.paths.database, true)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

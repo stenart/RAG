@@ -94,12 +94,18 @@ fn absent_then_user_then_project_config() -> Result<()> {
     let temp = tempdir()?;
     let cwd = temp.path().canonicalize()?;
     let user = user_dir(&cwd).join("rag.toml");
-    assert_eq!(run(cli(&cwd).arg("config-path"))?, json!({"config": null}));
+    assert_eq!(
+        run(cli(&cwd).arg("config-path"))?,
+        json!({"config": null, "requires_trust": false})
+    );
     assert!(!user.exists());
     assert!(!cli(&cwd).arg("status").output()?.status.success());
 
     run(cli(&cwd).args(["init", "--user"]))?;
-    assert_eq!(run(cli(&cwd).arg("config-path"))?, json!({"config": user}));
+    assert_eq!(
+        run(cli(&cwd).arg("config-path"))?,
+        json!({"config": user, "requires_trust": false})
+    );
     let original = fs::read(&user)?;
     assert!(
         !cli(&cwd)
@@ -112,7 +118,7 @@ fn absent_then_user_then_project_config() -> Result<()> {
     run(cli(&cwd).arg("init"))?;
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": cwd.join("rag.toml")})
+        json!({"config": cwd.join("rag.toml"), "requires_trust": true})
     );
     assert_eq!(fs::read(&user)?, original);
     Ok(())
@@ -147,7 +153,10 @@ fn user_config_anchors_relative_paths_and_invalid_local_config_blocks_fallback()
     fails(cli(&cwd).arg("config-path"), "rag.toml")?;
     fs::remove_dir(&local)?;
     fs::write(&local, "[invalid")?;
-    assert_eq!(run(cli(&cwd).arg("config-path"))?, json!({"config": local}));
+    assert_eq!(
+        run(cli(&cwd).arg("config-path"))?,
+        json!({"config": local, "requires_trust": true})
+    );
     fails(cli(&cwd).arg("status"), "rag.toml")?;
     fs::remove_file(&local)?;
     std::os::unix::fs::symlink("missing.toml", &local)?;
@@ -165,8 +174,11 @@ fn linux_uses_home_when_xdg_is_unset() -> Result<()> {
     fs::write(&file, "")?;
     assert_eq!(
         run(cli(&cwd).env_remove("XDG_CONFIG_HOME").arg("config-path"))?,
-        json!({"config": file})
+        json!({"config": file, "requires_trust": false})
     );
-    assert_eq!(run(cli(&cwd).arg("config-path"))?, json!({"config": null}));
+    assert_eq!(
+        run(cli(&cwd).arg("config-path"))?,
+        json!({"config": null, "requires_trust": false})
+    );
     Ok(())
 }

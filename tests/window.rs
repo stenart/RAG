@@ -69,7 +69,7 @@ impl Project {
         self.record(|| {
             Command::new(env!("CARGO_BIN_EXE_rust-rag"))
                 .current_dir(self.dir.path())
-                .env_remove("RUST_RAG_CONFIG")
+                .env("RUST_RAG_CONFIG", "rag.toml")
                 .env_remove("RUST_RAG_TOKENIZER")
                 .env_remove("RUST_RAG_DB")
                 .env("TEST_EMBED_KEY", "model-secret")

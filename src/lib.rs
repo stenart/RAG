@@ -10,9 +10,11 @@
 //! # Ok(()) }
 //! ```
 mod budget;
+pub mod cache;
 mod chunk;
 pub mod config;
 pub mod credentials;
+pub mod diagnostics;
 pub mod discovery;
 mod extract;
 mod fit;
@@ -20,11 +22,13 @@ mod http;
 mod index;
 mod injection;
 mod model;
+pub mod relevance;
 mod rerank;
 mod scan;
 mod search;
 mod store;
 mod tokenize;
+pub mod trust;
 
 use std::path::{Path, PathBuf};
 
@@ -74,6 +78,7 @@ impl Rag {
         Self::new(Config::discover(None)?)
     }
 
+    /// Open an explicitly trusted file. Use `discover` for automatic project selection.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::new(Config::load(path)?)
     }
@@ -125,7 +130,7 @@ impl Rag {
             query,
             top_k,
             self.config.tokenizer_bytes()?.as_deref(),
-            &[],
+            None,
         )
     }
 

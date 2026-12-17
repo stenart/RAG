@@ -18,6 +18,18 @@ const FOOTER: &str = "</rust-rag>\n\n";
 pub struct InjectedContext {
     pub context: String,
     pub chunks: usize,
+    /// Omitted for successful injection. Never contains question or passage text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<&'static str>,
+}
+
+impl InjectedContext {
+    fn skipped(reason: &'static str) -> Self {
+        Self {
+            skip_reason: Some(reason),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -98,8 +110,14 @@ pub(crate) fn resize(
 
 pub(crate) fn build(cfg: &Config, question: &str) -> Result<InjectedContext> {
     let settings = &cfg.injection;
-    if !settings.enabled || question.trim().is_empty() {
-        return Ok(InjectedContext::default());
+    if !settings.enabled {
+        return Ok(InjectedContext::skipped("disabled"));
+    }
+    if question.trim().is_empty() {
+        return Ok(InjectedContext::skipped("empty_query"));
+    }
+    if cfg.adaptive.skip(question) {
+        return Ok(InjectedContext::skipped("conversational"));
     }
     let window = Window::new(cfg, settings.context_limit, settings.tokenizer.as_deref())?;
     let available = window.limit().saturating_sub(window.count(question)? + 8);
@@ -108,26 +126,38 @@ pub(crate) fn build(cfg: &Config, question: &str) -> Result<InjectedContext> {
         Ok(block.chars().count() <= settings.max_context_chars && window.count(block)? <= max)
     };
     if !fits(&format!("{HEADER}{FOOTER}"))? {
-        return Ok(InjectedContext::default());
+        return Ok(InjectedContext::skipped("budget"));
     }
     let hits = search::retrieve(
         cfg,
         question,
         settings.top_k,
         cfg.tokenizer_bytes()?.as_deref(),
-        &settings.stop_words,
+        Some(&settings.stop_words),
     )?;
+    let Some(best) = hits.first().map(|hit| hit.score) else {
+        return Ok(InjectedContext::skipped("no_matches"));
+    };
+    if settings.min_score.is_some_and(|minimum| best < minimum) {
+        return Ok(InjectedContext::skipped("below_min_score"));
+    }
+    let relative = cfg.adaptive.cutoff(best);
     let records = hits
         .into_iter()
         .take_while(|hit| {
             settings
                 .min_score
                 .is_none_or(|minimum| hit.score >= minimum)
+                && relative.is_none_or(|minimum| hit.score >= minimum)
         })
         .enumerate()
         .map(|(i, hit)| Record {
             source: citation(cfg, &hit, i + 1),
             text: hit.text,
         });
-    render(records, fits)
+    let mut result = render(records, fits)?;
+    if result.chunks == 0 {
+        result.skip_reason = Some("budget");
+    }
+    Ok(result)
 }

@@ -2,12 +2,15 @@ use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
     path::PathBuf,
+    process::ExitCode,
 };
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rust_rag::credentials::StoredKey;
-use rust_rag::{Config, Hit, IndexOptions, Rag, config::EXAMPLE, discovery};
+use rust_rag::{
+    Config, Hit, IndexOptions, Rag, cache, config::EXAMPLE, diagnostics, discovery, trust,
+};
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -17,6 +20,9 @@ struct Cli {
     /// Use this TOML file instead of discovering project or per-user rag.toml.
     #[arg(short, long, global = true, env = "RUST_RAG_CONFIG")]
     config: Option<PathBuf>,
+    /// Require a matching project grant even for an explicitly pinned configuration.
+    #[arg(long, global = true)]
+    require_trust: bool,
     /// Override paths.roots. Repeat for multiple files or directories.
     #[arg(long = "root", global = true)]
     roots: Vec<PathBuf>,
@@ -43,6 +49,21 @@ enum Operation {
     },
     /// Print the selected configuration path without loading any models or secrets.
     ConfigPath,
+    /// Validate TOML settings without using the configured paths or providers.
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Check local configuration and index health. Network probes are opt-in.
+    Doctor {
+        /// Send synthetic test data to active providers, using configured credentials.
+        #[arg(long)]
+        online: bool,
+    },
+    /// Review or change the approval for ./rag.toml or an explicitly named file.
+    #[command(subcommand)]
+    Trust(TrustCommand),
+    /// Inspect or empty the persistent model cache.
+    #[command(subcommand)]
+    Cache(CacheCommand),
     /// Manage API keys in the operating system password store.
     #[command(subcommand)]
     Credential(CredentialCommand),
@@ -68,6 +89,30 @@ enum Operation {
     Ask(Query),
     /// Show database statistics and check index settings.
     Status,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Check the configuration syntax, paths and setting ranges, without I/O to providers.
+    Validate,
+}
+
+#[derive(Subcommand)]
+enum TrustCommand {
+    /// Report whether a matching grant exists for the current file.
+    Status,
+    /// Approve this project configuration after reviewing its contents.
+    Grant,
+    /// Forget this project's grant, including for previous versions of its file.
+    Revoke,
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Count live and expired entries without creating the cache.
+    Stats,
+    /// Delete cached embeddings and token counts, preserving the document index.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -180,8 +225,63 @@ fn print_source(hit: &Hit) {
     );
 }
 
-fn main() -> Result<()> {
+fn load(cli: &Cli) -> Result<Config> {
+    let mut selected = discovery::select(cli.config.as_deref())?.context(
+        "no rag.toml found. Run rust-rag init, rust-rag init --user, or specify --config",
+    )?;
+    selected.requires_trust |= cli.require_trust;
+    // Syntax and setting validation never follows a path from the TOML.
+    let mut cfg = if matches!(cli.command, Operation::Config(ConfigCommand::Validate)) {
+        Config::load(&selected.path)?
+    } else {
+        selected.load()?
+    };
+    let cwd = std::env::current_dir()?;
+    if !cli.roots.is_empty() {
+        cfg.paths.roots = cli.roots.iter().map(|p| cwd.join(p)).collect();
+    }
+    if let Some(path) = &cli.database {
+        cfg.paths.database = cwd.join(path);
+    }
+    if let Some(path) = &cli.tokenizer {
+        cfg.paths.tokenizer = Some(cwd.join(path));
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if let Operation::Doctor { online } = cli.command {
+        let report = match load(&cli) {
+            Ok(cfg) => diagnostics::doctor(cfg, online),
+            Err(error) if error.is::<trust::Untrusted>() => diagnostics::failure(
+                online,
+                "trust",
+                "Untrusted or changed rag.toml. Review it and run rust-rag trust grant.",
+            ),
+            Err(_) => diagnostics::failure(
+                online,
+                "config",
+                "Cannot load configuration. Check rust-rag config-path and rust-rag config validate.",
+            ),
+        };
+        if cli.json {
+            print_json(&report)?;
+        } else {
+            print!("{report}");
+        }
+        return Ok(if report.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    run(cli)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(cli: Cli) -> Result<()> {
     if let Operation::Init { user } = cli.command {
         let path = if user {
             discovery::user_path()?
@@ -197,18 +297,25 @@ fn main() -> Result<()> {
         if cli.json {
             print_json(&serde_json::json!({"config":path}))?;
         } else {
-            println!(
-                "Created {}. Review paths, then run rust-rag index --dry-run.",
-                path.display()
-            );
+            println!("Created {}. Review paths and providers.", path.display());
+            if !user {
+                println!("Before automatic project discovery, run rust-rag trust grant.");
+            }
+            println!("Preview files with rust-rag index --dry-run.");
         }
         return Ok(());
     }
 
     if matches!(cli.command, Operation::ConfigPath) {
-        let path = discovery::discover(cli.config.as_deref())?;
+        let selected = discovery::select(cli.config.as_deref())?;
+        let requires_trust = selected
+            .as_ref()
+            .is_some_and(|s| s.requires_trust || cli.require_trust);
+        let path = selected.map(|s| s.path);
         if cli.json {
-            return print_json(&serde_json::json!({"config":path}));
+            return print_json(
+                &serde_json::json!({"config":path, "requires_trust":requires_trust}),
+            );
         }
         if let Some(path) = path {
             println!("{}", path.display());
@@ -218,24 +325,79 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let mut cfg = Config::discover(cli.config.as_deref())?;
-    if let Operation::Credential(command) = cli.command {
-        return manage_credential(&cfg, command, cli.json);
+    if let Operation::Trust(action) = cli.command {
+        let path = std::path::absolute(cli.config.unwrap_or_else(|| PathBuf::from("rag.toml")))?;
+        let revision = match action {
+            TrustCommand::Status => trust::revision(&path)?,
+            TrustCommand::Grant => Some(trust::grant(&path)?),
+            TrustCommand::Revoke => {
+                trust::revoke(&path)?;
+                None
+            }
+        };
+        let trusted = revision.is_some();
+        if cli.json {
+            return print_json(
+                &serde_json::json!({"config":path, "trusted":trusted, "revision":revision}),
+            );
+        }
+        println!(
+            "{} · {}",
+            path.display(),
+            if trusted {
+                "trusted"
+            } else {
+                "no matching grant"
+            }
+        );
+        return Ok(());
     }
-    let cwd = std::env::current_dir()?;
-    if !cli.roots.is_empty() {
-        cfg.paths.roots = cli.roots.iter().map(|p| cwd.join(p)).collect();
-    }
-    if let Some(path) = cli.database {
-        cfg.paths.database = cwd.join(path);
-    }
-    if let Some(path) = cli.tokenizer {
-        cfg.paths.tokenizer = Some(cwd.join(path));
+
+    let cfg = load(&cli)?;
+    match cli.command {
+        Operation::Config(ConfigCommand::Validate) => {
+            if cli.json {
+                return print_json(&serde_json::json!({"valid":true}));
+            }
+            println!("Configuration is valid. Run rust-rag doctor to check local resources.");
+            return Ok(());
+        }
+        Operation::Credential(command) => return manage_credential(&cfg, command, cli.json),
+        Operation::Cache(CacheCommand::Stats) => {
+            let stats = cache::stats(&cfg)?;
+            if cli.json {
+                return print_json(&stats);
+            }
+            println!(
+                "{} · {} · {} embeddings · {} token counts · {} expired",
+                stats.path.display(),
+                if stats.enabled { "enabled" } else { "disabled" },
+                stats.embeddings,
+                stats.token_counts,
+                stats.expired
+            );
+            return Ok(());
+        }
+        Operation::Cache(CacheCommand::Clear) => {
+            let cleared = cache::clear(&cfg)?;
+            if cli.json {
+                return print_json(&serde_json::json!({"cleared":cleared}));
+            }
+            println!("Cleared {cleared} cache entries.");
+            return Ok(());
+        }
+        _ => {}
     }
     let rag = Rag::new(cfg)?;
 
     match cli.command {
-        Operation::Init { .. } | Operation::ConfigPath | Operation::Credential(_) => unreachable!(),
+        Operation::Init { .. }
+        | Operation::ConfigPath
+        | Operation::Credential(_)
+        | Operation::Trust(_)
+        | Operation::Config(_)
+        | Operation::Doctor { .. }
+        | Operation::Cache(_) => unreachable!(),
         Operation::Index { dry_run: true, .. } => {
             let plan = rag.plan()?;
             if cli.json {

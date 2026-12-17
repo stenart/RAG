@@ -59,7 +59,7 @@ fn unavailable_secret_service_fails_closed_and_does_not_save_a_file() -> Result<
             "DBUS_SESSION_BUS_ADDRESS",
             "unix:path=/nonexistent-rust-rag-test/bus",
         )
-        .env_remove("RUST_RAG_CONFIG")
+        .env("RUST_RAG_CONFIG", "rag.toml")
         .args(["--json", "credential", "set", "embeddings", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

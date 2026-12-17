@@ -23,7 +23,7 @@ fn service(url: &Url, account: &str) -> String {
     format!("rust-rag:{}", scope.finalize().to_hex())
 }
 
-fn loopback(url: &Url) -> bool {
+pub(crate) fn loopback(url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     host == "localhost"
         || host

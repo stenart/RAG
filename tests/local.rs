@@ -46,6 +46,8 @@ fn paths_filters_and_reserved_files() -> Result<()> {
 roots = [".", "a.rs", "docs", "docs/x.skip.md"]
 database = "store/custom.json"
 tokenizer = "tokens.json"
+[cache]
+path = "cache.json"
 [files]
 exclude = ["**/private/**", "**/*.skip.md"]
 max_bytes = 40
@@ -59,6 +61,7 @@ max_bytes = 40
         fs::create_dir_all(base.join(dir))?;
     }
     fs::write(base.join(".gitignore"), "deny.md\n")?;
+    fs::write(base.join("cache.json"), "reserved")?;
     for file in [
         "a.rs",
         "docs/ok.MD",
@@ -219,6 +222,7 @@ fn rejects_mistyped_or_dangerous_settings_and_foreign_databases() -> Result<()> 
     let cfg = dir.path().join("rag.toml");
     for invalid in [
         "[paths]\nroot=['.']",
+        "[files]\nexclude=['[unclosed']",
         "[paths]\nroots=[]",
         "[paths]\ndatabase=''",
         "[chunking]\nsize=10\noverlap=10",

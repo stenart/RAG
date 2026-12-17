@@ -17,6 +17,9 @@ pub struct Config {
     pub files: Files,
     pub chunking: Chunking,
     pub retrieval: Retrieval,
+    pub adaptive: crate::relevance::Adaptive,
+    pub deduplication: crate::relevance::Deduplication,
+    pub cache: crate::cache::CacheSettings,
     pub injection: Injection,
     pub embeddings: Model,
     pub chat: Model,
@@ -259,6 +262,9 @@ impl Default for Config {
             files: Files::default(),
             chunking: Chunking::default(),
             retrieval: Retrieval::default(),
+            adaptive: Default::default(),
+            deduplication: Default::default(),
+            cache: Default::default(),
             injection: Injection::default(),
             embeddings: Model::default(),
             chat: Model::default(),
@@ -312,25 +318,27 @@ impl Default for Retrieval {
 impl Config {
     /// Load the first matching project or per-user configuration, or an explicit override.
     pub fn discover(explicit: Option<&Path>) -> Result<Self> {
-        let path = crate::discovery::discover(explicit)?.context(
-            "no rag.toml found. Run rust-rag init, rust-rag init --user, or specify --config",
-        )?;
-        Self::load(path)
+        crate::discovery::select(explicit)?
+            .context(
+                "no rag.toml found. Run rust-rag init, rust-rag init --user, or specify --config",
+            )?
+            .load()
     }
 
-    /// Resolve file paths relative to the TOML file, independently of the caller's cwd.
+    /// Load an explicitly trusted file. Relative paths resolve against its real directory.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = path.canonicalize().with_context(|| {
-            format!(
-                "cannot open {} (create a config with rust-rag init)",
-                path.display()
-            )
-        })?;
-        let raw = fs::read_to_string(&file)?;
+        Self::load_checked(path.as_ref(), false)
+    }
+
+    pub(crate) fn load_checked(path: &Path, requires_trust: bool) -> Result<Self> {
+        let source = crate::trust::Source::read(path, requires_trust)?;
+        Self::parse(source.file, &source.raw)
+    }
+
+    pub(crate) fn parse(file: PathBuf, raw: &str) -> Result<Self> {
         // The default TOML diagnostic prints entire lines, which can include
         // accidentally pasted credentials. Only include the location and reason.
-        let mut cfg: Config = toml::from_str(&raw).map_err(|e: toml::de::Error| {
+        let mut cfg: Config = toml::from_str(raw).map_err(|e: toml::de::Error| {
             let at = e
                 .span()
                 .map(|span| {
@@ -350,6 +358,7 @@ impl Config {
             .roots
             .iter_mut()
             .chain(std::iter::once(&mut cfg.paths.database))
+            .chain(cfg.cache.path.iter_mut())
             .chain(cfg.paths.tokenizer.iter_mut())
             .chain(cfg.injection.tokenizer.iter_mut())
             .chain(cfg.chat.tokenizer.iter_mut())
@@ -364,7 +373,12 @@ impl Config {
         Ok(cfg)
     }
 
-    pub(crate) fn validate(&self) -> Result<()> {
+    /// Validate settings without opening the configured paths or contacting providers.
+    pub fn validate(&self) -> Result<()> {
+        self.adaptive.validate()?;
+        self.deduplication.validate()?;
+        self.cache.validate(&self.paths.database)?;
+        crate::scan::exclusions(self)?;
         ensure!(
             !self.paths.roots.is_empty(),
             "paths.roots must include a file or directory"

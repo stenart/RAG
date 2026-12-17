@@ -154,7 +154,8 @@ tokenizer = "tokenizer.json"
     OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_MODELS_FETCH: "true",
     RUST_RAG_INJECT_TIMEOUT_MS: "30000",
   })
-  async function runHost(prompt: string, tools: string[], automatic = true) {
+  if (process.platform !== "linux") env.RUST_RAG_CONFIG = configPath
+  async function runHost(prompt: string, tools: string[], automatic = true, trusted = true) {
     commands = tools
     requests.length = trace.length = tokenized.length = 0
     const run = promisify(execFile)("opencode", [
@@ -183,7 +184,7 @@ tokenizer = "tokenizer.json"
     }
     for (const request of requests) {
       assert.ok(request.user.includes(prompt), "missing original question")
-      assert.equal(request.capped, false, "unexpected generation limit on wire")
+      if (trusted) assert.equal(request.capped, false, "unexpected generation limit on wire")
       assert.ok(request.tokens <= contextLimit, "outgoing prompt exceeds model context")
     }
     return calls
@@ -199,6 +200,20 @@ tokenizer = "tokenizer.json"
   assert.ok(requests[0].user.includes("guide.md"), "missing source citation")
   assert.ok(!requests[0].user.includes(region))
 
+  // The unreviewed local file must suppress the working user configuration.
+  // A grant must then enable the project on the real provider transport.
+  const projectPath = join(cwd, "rag.toml")
+  if (process.platform === "linux") {
+    await writeFile(projectPath, config)
+    await copyFile(join(configDir, "tokenizer.json"), join(cwd, "tokenizer.json"))
+    await runHost("What is the project mascot?", [], false, false)
+    assert.ok(!requests[0].user.includes(evidence) && !requests[0].user.includes("<rust-rag>"))
+    await promisify(execFile)("rust-rag", ["trust", "grant"], { cwd, env })
+    await promisify(execFile)("rust-rag", ["index"], { cwd, env })
+    await runHost("Thanks!", [], false)
+    assert.ok(!requests[0].user.includes("<rust-rag>"))
+  }
+
   // Searching for the mascot adds a 2,000-token tool result. On the next
   // model call, the deployment reference must shrink to make room for it.
   await runHost("Which region hosts deployments?", ["rag_search"])
@@ -212,7 +227,10 @@ tokenizer = "tokenizer.json"
   }
 
   // Disabling automatic injection leaves the explicit tools available.
-  await writeFile(configPath, config + "enabled = false\n")
+  await writeFile(projectPath, config + "enabled = false\n")
+  if (process.platform === "linux") {
+    await promisify(execFile)("rust-rag", ["trust", "grant"], { cwd, env })
+  }
   env.RUST_RAG_ENABLE_INDEX = "1"
   const calls = await runHost("Index the guide and find its mascot.", [
     "rag_index", "rag_status", "rag_search", "rag_ask",
