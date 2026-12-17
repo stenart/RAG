@@ -2,6 +2,8 @@
 
 Search documents and code from a Rust library, a command line, or OpenCode. The index lives in a SQLite file. You can search offline, use an OpenAI-compatible embedding model, or combine keyword and vector results. The `ask` command sends retrieved excerpts to a chat model and returns the answer with numbered sources.
 
+See the [project roadmap](roadmap.md) for planned work, linked issues, and completed features.
+
 ## Try it locally
 
 **Version 0.6.0** adds [project trust](#project-trust), [diagnostics](#diagnostics), an [optional model cache](#persistent-model-cache), and [adaptive retrieval and deduplication](#adaptive-retrieval-and-deduplication). When upgrading, replace both the CLI and the OpenCode plugin. Review and approve any automatically discovered project config with `rust-rag trust grant`.
