@@ -6,16 +6,41 @@ The index persists across sessions. The plugin does not write conversations to t
 
 ## Install or upgrade
 
-1. [Install the Rust CLI](../README.md) and check `rust-rag --version`. Use the **0.6.0 CLI and plugin** together for automatic discovery and project trust checks. Previous indexes work with unchanged indexing settings.
-2. Use `rust-rag --json config-path` to check the active files. If needed, use `rust-rag init` for a project or `rust-rag init --user` for a shared configuration. Review the roots, exclusions, retrieval mode, providers and credential names. For an automatically selected project file run `rust-rag trust grant`. Check `rust-rag doctor`. Preview with `rust-rag index --dry-run`, then run `rust-rag index`.
-3. Install or replace the plugin in that project. OpenCode discovers the file and installs its plugin SDK at startup.
+Build the current CLI from the Rust RAG repository root. The adapter is included in every build. The optional `plugins` feature adds the WASM source plugins such as Confluence and GitHub Wiki.
 
-   ```sh
-   mkdir -p .opencode/plugins
-   cp /path/to/rust-rag/opencode/rust-rag.ts .opencode/plugins/
-   ```
+```sh
+cargo install --locked --path . --features plugins --force
+rust-rag opencode --help
+```
 
-4. Start or restart OpenCode with the executable and relevant API key variables available. Ask a question like “How do we roll back a release?” No special command or tool name is needed.
+**Run the next commands from the project you open in OpenCode.** For a Git repository, use the worktree root. These commands work in PowerShell and Unix shells.
+
+```sh
+rust-rag opencode install
+rust-rag opencode status
+```
+
+The installer writes the bundled [rust-rag.js](rust-rag.js) to `.opencode/plugins/`. It leaves `opencode.json` and your RAG configuration alone. The bundle includes the SDK tool helper and its validator. You can also copy this one JavaScript file manually. The [TypeScript source](rust-rag.ts) is for development and imports npm packages.
+
+- **Upgrading an existing copy** — Review the files first, then run `rust-rag opencode install --replace`. This backs up previous `rust-rag.ts` and `rust-rag.js` copies found in either `plugin/` or `plugins/` to uniquely named `.bak` files outside the loader directory. It prints the backup paths. An identical bundle needs no replacement.
+- **Installing for all projects** — Use `rust-rag opencode install --user` and `rust-rag opencode status --user`. OpenCode uses `$XDG_CONFIG_HOME/opencode/plugins/` or `~/.config/opencode/plugins/` by default, including on Windows. The installer prints the actual path. Review which projects can use your user-level RAG settings before selecting this scope.
+- **Avoid duplicate loading** — Keep one copy across project, user and custom OpenCode configuration directories. If you previously added a manual `plugin` entry for this adapter, remove that entry when using file discovery. Fully restart OpenCode, including any running server or desktop app.
+
+## Check registration
+
+1. Run `rust-rag opencode status` with the same scope as installation. A result of `current` confirms the file matches the installed Rust CLI. If the subcommand is unknown, check your PATH for an earlier binary using `Get-Command rust-rag -All` in PowerShell or `type -a rust-rag` in Bash.
+2. Run `opencode debug config` in the same project and look for the file URL ending in `/plugins/rust-rag.js`. If absent, check the project root and any custom config directory or disabled project discovery. Keep the output private because it may include provider settings.
+3. Start `opencode --print-logs --log-level INFO`. Look for `Rust RAG loaded` and the tool names. The OpenCode server exposes `rag_status`, `rag_search` and `rag_ask` to the model. They are tools, so check by asking the agent to call `rag_status`. Slash commands, MCP listings and `rust-rag plugins list` cover different features. Set `RUST_RAG_ENABLE_INDEX=1` before launch to expose `rag_index`.
+4. If the tools load but cannot run, use `rust-rag --json config-path` from the worktree root. Run `rust-rag init` if needed. Review the active files, paths and endpoints, then use `rust-rag trust grant` for an automatically discovered project configuration. Run `rust-rag doctor`, `rust-rag index --dry-run` and `rust-rag index`. Restart OpenCode after adding a configuration or changing environment variables.
+
+If the desktop app has a different PATH, set `RUST_RAG_BIN` to the full executable path in the environment that launches OpenCode. For example, in PowerShell you can start a session with
+
+```powershell
+$env:RUST_RAG_BIN = (Get-Command rust-rag.exe).Source
+opencode --print-logs --log-level INFO
+```
+
+The adapter registers its tools even if it cannot find the CLI or configuration. OpenCode may manage packages of its own independently. The bundled adapter uses only Node built-ins at runtime.
 
 ## Configuration and credentials
 
@@ -169,7 +194,10 @@ From this directory with Node.js 24 and npm, run the SDK checks.
 ```sh
 npm ci
 npm run typecheck
+npm run check:bundle
 npm test
 ```
 
-With `opencode` and `rust-rag` on PATH on Linux, run `npm run test:opencode`. Loopback model servers check user and project discovery, approval, a skipped greeting, the first provider request without tool calls, a smaller reference block after a large tool result, the absence of output caps, and tool-only mode with all four manual tools. OpenCode may need network access to install its SDK. Tested with OpenCode 1.19.6. The message transform API is experimental.
+After editing `rust-rag.ts` or the dependencies, run `npm run build` and rebuild the CLI to refresh its embedded adapter. The npm overrides select patched transitive versions for the pinned SDK. Review them whenever upgrading the SDK.
+
+With `opencode` and the rebuilt `rust-rag` on PATH on Linux, run `npm run test:opencode`. The test upgrades a legacy TypeScript copy in an isolated project, checks OpenCode's live tool registry with a missing executable and an unavailable npm registry, then verifies tool definitions and automatic injection on the first model request. Local model responses exercise all four tools, project trust, skipped greetings and the context budget after large tool results. Tested with OpenCode 1.19.6. The message transform API is experimental.

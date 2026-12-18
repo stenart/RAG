@@ -1,4 +1,5 @@
 mod index_output;
+mod opencode;
 
 use index_output::ProgressMode;
 use std::{
@@ -76,6 +77,9 @@ enum Operation {
     /// Manage installed source plugin permissions.
     #[command(subcommand)]
     Plugins(PluginCommand),
+    /// Install or check the OpenCode adapter without loading a RAG configuration.
+    #[command(subcommand)]
+    Opencode(opencode::Command),
     /// Poll local and remote sources until stopped.
     Watch,
     /// Export the last committed index as a portable read-only SQLite file.
@@ -360,6 +364,9 @@ fn main() -> Result<ExitCode> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Operation::Opencode(command) = cli.command {
+        return command.run(cli.json);
+    }
     if let Operation::Init { user } = cli.command {
         // Avoid shadowing real user settings with the sample model IDs,
         // endpoints and limits when initializing a new project.
@@ -526,6 +533,7 @@ database = ".rust-rag/index.sqlite3"
             println!("Snapshot saved to {}", destination.display());
         }
         Operation::Init { .. }
+        | Operation::Opencode(_)
         | Operation::Plugins(_)
         | Operation::Watch
         | Operation::ConfigPath

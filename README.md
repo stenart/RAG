@@ -612,16 +612,20 @@ The retriever looks farther down the ranking to fill gaps. `overfetch` multiplie
 
 ## Connect OpenCode
 
-Install the CLI on PATH. Copy the plugin into the project with your reviewed `rag.toml` and built index.
+Build the current CLI from the repository root with `cargo install --locked --path . --features plugins --force`. The `plugins` feature includes the optional wiki sources. All CLI builds include the OpenCode adapter.
+
+In the project directory you open in OpenCode, run
 
 ```sh
-mkdir -p .opencode/plugins
-cp /path/to/rust-rag/opencode/rust-rag.ts .opencode/plugins/
+rust-rag opencode install
+rust-rag opencode status
 ```
+
+**Upgrading from the TypeScript copy?** Run `rust-rag opencode install --replace` instead. It backs up previous copies and installs one self-contained `.opencode/plugins/rust-rag.js` file. No npm setup is needed for this adapter. To install for your user account, add `--user` to both commands. Pick one scope per project. See the [installation and registration checks](opencode/README.md#check-registration).
 
 **Automatic context is on by default.** Restart OpenCode and ask “What is the rollback procedure?” The plugin looks up the current question before the first model request and adds cited references to the outgoing user message. The model can use them immediately. This draws from your persistent document index. The plugin does not add your conversations to that index.
 
-Use the 0.6.0 CLI and plugin together for automatic discovery and project trust checks. Restart OpenCode after changing which configuration file to use. Edit or add this section of `rag.toml` to change how much material is attached. These settings do not require reindexing.
+After a CLI upgrade, update the installed adapter too. Restart OpenCode after changing which configuration file to use. Edit or add this section of `rag.toml` to change how much material is attached. These settings do not require reindexing.
 
 ```toml
 [injection]
@@ -655,6 +659,7 @@ cargo test --locked --manifest-path plugins/Cargo.toml --workspace
 cd opencode
 npm ci
 npm run typecheck
+npm run check:bundle
 npm test
 npm run test:opencode  # requires OpenCode and rust-rag on PATH
 ```

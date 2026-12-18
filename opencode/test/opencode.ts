@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
-import { execFile } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -9,20 +10,61 @@ import { join } from "node:path"
 import { test } from "node:test"
 import { promisify } from "node:util"
 
+const readTools = ["rag_ask", "rag_search", "rag_status"]
+
+// Inspect the host registry itself before sending any prompts. A plugin path
+// in "opencode debug config" alone doesn't establish that it loaded.
+async function checkRegistration(cwd: string, env: NodeJS.ProcessEnv) {
+  const password = randomUUID()
+  const host = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", "0"], {
+    cwd, stdio: ["ignore", "pipe", "pipe"],
+    env: { ...env, OPENCODE_SERVER_USERNAME: "opencode", OPENCODE_SERVER_PASSWORD: password,
+      RUST_RAG_BIN: join(cwd, "absent-cli") },
+  })
+  // The npm launcher forwards SIGTERM to the native server.
+  const timeout = setTimeout(() => host.kill("SIGTERM"), 60_000)
+  try {
+    const url = await new Promise<string>((resolve, reject) => {
+      host.once("error", reject)
+      host.once("exit", () => reject(new Error("OpenCode exited before reporting its address")))
+      for (const stream of [host.stdout, host.stderr]) {
+        let output = ""
+        stream.setEncoding("utf8").on("data", (chunk: string) => {
+          output = (output + chunk).slice(-4096)
+          const match = output.match(/http:\/\/127\.0\.0\.1:\d+(?=\s)/)
+          if (match) resolve(match[0])
+        })
+      }
+    })
+    const response = await fetch(url + "/experimental/tool/ids", {
+      headers: { authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64") },
+      signal: AbortSignal.timeout(45_000),
+    })
+    assert.equal(response.status, 200)
+    const tools: string[] = await response.json()
+    assert.deepEqual(tools.filter(name => name.startsWith("rag_")).sort(), readTools)
+  } finally {
+    clearTimeout(timeout)
+    if (host.pid && host.exitCode === null && host.signalCode === null) {
+      const exited = once(host, "exit")
+      host.kill("SIGTERM")
+      await exited
+    }
+  }
+}
+
 // Exercise the real OpenCode host and Rust binary. One loopback model drives
 // OpenCode via streaming tool calls, another answers rust-rag's chat request.
 test("OpenCode retrieves before the first model call and supports explicit RAG tools", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "rag-host-"))
   t.after(() => rm(root, { force: true, recursive: true }))
-  const cwd = join(root, "project")
+  const cwd = join(root, "project with spaces")
+  await mkdir(cwd)
   // Linux exercises real user-level discovery with no config in the project.
   const configHome = join(root, "xdg-config")
   const configDir = process.platform === "linux" ? join(configHome, "rust-rag") : cwd
   const configPath = join(configDir, "rag.toml")
   await mkdir(configDir, { recursive: true })
-  const plugins = join(cwd, ".opencode", "plugins")
-  await mkdir(plugins, { recursive: true })
-  await copyFile(new URL("../rust-rag.ts", import.meta.url), join(plugins, "rust-rag.ts"))
   const evidence = "Project mascot is a snow leopard."
   const region = "Deployments run in the Helsinki region."
   const contextLimit = 16_384
@@ -38,13 +80,18 @@ test("OpenCode retrieves before the first model call and supports explicit RAG t
   }))
 
   let commands: string[] = []
-  const requests: { user: string; hasToolResult: boolean; tokens: number; capped: boolean }[] = []
+  const requests: { user: string; hasToolResult: boolean; tokens: number; capped: boolean; tools: string[] }[] = []
   const tokenized: { model: string; text: string }[] = []
   const trace: string[] = []
   let grounded = false
   let reviewed = false
   const draft = "Unverified draft: penguin [1]"
   const server = createServer(async (req, res) => {
+    if (req.url?.startsWith("/v1/unavailable-registry/")) {
+      res.writeHead(404)
+      res.end()
+      return
+    }
     let body = ""
     for await (const chunk of req) body += chunk
     const input = JSON.parse(body)
@@ -88,6 +135,8 @@ test("OpenCode retrieves before the first model call and supports explicit RAG t
     const prompt = JSON.stringify({ messages, tools: input.tools, tool_choice: input.tool_choice })
     requests.push({
       user: JSON.stringify(messages.filter(m => m.role === "user")),
+      tools: (input.tools ?? []).map((t: { function: { name: string } }) => t.function.name)
+        .filter((name: string) => name.startsWith("rag_")).sort(),
       hasToolResult: messages.some(m => m.role === "tool"),
       tokens: prompt.split(/\s+/).length + 8,
       capped: "max_tokens" in input || "max_completion_tokens" in input,
@@ -182,6 +231,7 @@ tokenizer = "tokenizer.json"
     assert.deepEqual(calls.map(c => c.tool), commands)
     for (const call of calls) assert.equal(call.state.status, "completed", call.state.error)
     assert.equal(requests.length, tools.length + 1)
+    assert.deepEqual(requests[0].tools, env.RUST_RAG_ENABLE_INDEX === "1" ? [...readTools, "rag_index"].sort() : readTools)
     assert.equal(requests[0].hasToolResult, false)
     const beforeGeneration = trace.slice(0, trace.indexOf("generate"))
     assert.deepEqual([...new Set(beforeGeneration)], automatic ? ["count:embed", "embed", "count:rank", "rank"] : [])
@@ -204,6 +254,21 @@ tokenizer = "tokenizer.json"
     return calls
   }
 
+  const plugins = join(cwd, ".opencode", "plugins")
+  await mkdir(plugins, { recursive: true })
+  const old = join(plugins, "rust-rag.ts")
+  await writeFile(old, 'import { tool } from "@opencode-ai/plugin"\nexport default tool\n')
+  await promisify(execFile)("rust-rag", ["opencode", "install", "--replace"], { cwd, env })
+  await assert.rejects(readFile(old), { code: "ENOENT" })
+  assert.deepEqual(await readFile(join(cwd, ".opencode", "plugins", "rust-rag.js")),
+    await readFile(new URL("../rust-rag.js", import.meta.url)))
+  // A clean checkout must work even when OpenCode cannot install its SDK.
+  const registry = baseURL + "/unavailable-registry/"
+  await checkRegistration(cwd, {
+    ...env, BUN_CONFIG_REGISTRY: registry, npm_config_registry: registry,
+    BUN_INSTALL_CACHE_DIR: join(root, "empty-bun-cache"),
+  })
+  await assert.rejects(readFile(join(cwd, ".opencode/node_modules/@opencode-ai/plugin/package.json")), { code: "ENOENT" })
   await writeFile(configPath, config)
   await promisify(execFile)("rust-rag", ["index"], { cwd, env })
   assert.deepEqual(new Set(tokenized.map(r => r.text)), new Set([guide, deployments]))
