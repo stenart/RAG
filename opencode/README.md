@@ -117,10 +117,10 @@ The JSON response contains `context`, the initial number of `chunks` and a `skip
 
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `rag_status` | None | Inspect the local index |
+| `rag_status` | None | Inspect the local index, any pending manual checkpoint and watcher status |
 | `rag_search` | `query`, optional `top_k` | Retrieve excerpts and source locations |
 | `rag_ask` | `query`, optional `top_k` and `verify` | Ask Rust RAG's chat model and return its answer, selected sources and any verification status |
-| `rag_index` | None | Refresh the index when explicitly enabled |
+| `rag_index` | Optional `resume` boolean | Refresh a writable index when explicitly enabled, or continue an interrupted manual refresh |
 
 Tool queries must contain text. `top_k` accepts 1–50 and uses `reranker.top_k` if enabled and configured, otherwise `retrieval.top_k`. Each call runs without a shell and returns JSON. The adapter limits manual tool output to 1 MiB and manual tool execution to 3 minutes, or 30 minutes for indexing. For larger jobs run `rust-rag index` in the terminal.
 
@@ -132,9 +132,17 @@ When verification is enabled and matches exist, Rust RAG sends the draft and evi
 
 Automatic context injection runs separately. Its guidance also asks OpenCode to skip unnecessary citations. OpenCode's own model decides how to present the final answer.
 
-While `rag_index` runs, OpenCode's tool status shows the current stage, processed files, percentage, new chunks, ETA when available, and error or oversized counts. Hosts that lack live tool metadata still receive the final JSON report. The plugin reads [indexing progress](../README.md#indexing-progress-and-tracing) separately from the result. It limits status updates to known stages and numeric fields. For local filenames, failure details and request timings, run `rust-rag index --trace` in the project terminal.
+### Refreshes and recovery
 
-Both `rag_index` and `rust-rag index` refresh changed sources incrementally. For [Confluence Data Center 10](../README.md#confluence-data-center-10), point `RUST_RAG_BIN` at a CLI built with `--features confluence`. The CLI handles the personal access token when indexing. To keep the token out of the OpenCode environment, use the OS password store or refresh from a separate terminal. Automatic retrieval reads the local snapshot without contacting the wiki. OpenCode's provider can receive page text, titles and citation URLs. Access changes take effect in the local copy after a successful refresh.
+Set `RUST_RAG_ENABLE_INDEX=1` before starting OpenCode to expose `rag_index`. An empty argument object or `{"resume": false}` starts a fresh incremental pass and can replace a pending manual checkpoint. Use this tool only on explicit request. While it runs, OpenCode shows [indexing progress](../README.md#indexing-progress-and-tracing) with the current stage, file counts, percentage, new chunks, ETA and error counts. The adapter limits live updates to known stages and numeric fields.
+
+After an interruption, check `rag_status` or run `rust-rag status` in the project terminal. If `checkpoint.resumable` is true, use `rag_index` with `{"resume": true}` or run `rust-rag index --resume --trace` to see local diagnostics. The CLI rechecks current sources and reuses matching work. The tool never retries a failed resume as a fresh pass. The last committed index remains available to readers.
+
+### Wiki sources, scheduled updates and shared copies
+
+* For [Confluence pages and attachments](../docs/plugins.md) or [GitHub Wiki](../docs/github-wiki.md), point `RUST_RAG_BIN` at a CLI built with `--features plugins`. GitHub Wiki also requires Git on the indexing user's PATH. In a terminal, run `rust-rag plugins list` and review each instance with `rust-rag plugins inspect NAME`. Use `rust-rag plugins approve NAME` only after review. Project trust and plugin approval are separate. OpenCode cannot approve access or register credentials. To keep personal access tokens out of its environment, use the OS password store or run indexing separately.
+* Run [`rust-rag watch`](../docs/watch.md) separately for scheduled updates. The default local and remote intervals are 60 and 900 seconds respectively. Each plugin can override its remote interval. The watcher retries its own checkpoints independently. OpenCode never starts the watcher. Automatic retrieval uses the most recent committed index and never polls the wiki.
+* To use a [read-only snapshot](../docs/snapshots.md), set `paths.database` to the exported SQLite file and optionally set `paths.relative_root` to the recipient's checkout. Leave `RUST_RAG_ENABLE_INDEX` unset. Searching a shared copy requires no source plugin credentials. Access changes on the wiki do not erase existing copies. OpenCode's provider can receive page text, attachment excerpts, titles and citation URLs.
 
 ## Environment overrides
 

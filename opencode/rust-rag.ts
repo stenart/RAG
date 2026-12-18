@@ -298,7 +298,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
   async function invoke(
     command: "search" | "ask" | "status" | "index",
     context: ToolContext,
-    input?: { query: string; top_k?: number; verify?: boolean },
+    input?: { query: string; top_k?: number; verify?: boolean } | { resume?: boolean },
   ) {
     const signal = context.abort
     signal.throwIfAborted()
@@ -309,11 +309,15 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       throw new Error("Project trust could not be verified. Ask the user to review the files listed by rust-rag --json config-path and check rust-rag trust status in their terminal.")
     }
     const argv = [...flags, command]
-    if (input?.top_k !== undefined) argv.push("--top-k", String(input.top_k))
-    if (command === "ask" && typeof input?.verify === "boolean") {
-      argv.push(input.verify ? "--verify" : "--no-verify")
+    if (command === "index") {
+      if (input && "resume" in input && input.resume === true) argv.push("--resume")
+    } else if (input && "query" in input) {
+      if (input.top_k !== undefined) argv.push("--top-k", String(input.top_k))
+      if (command === "ask" && typeof input.verify === "boolean") {
+        argv.push(input.verify ? "--verify" : "--no-verify")
+      }
+      argv.push("--", input.query)
     }
-    if (input) argv.push("--", input.query)
 
     let output: string
     try {
@@ -326,10 +330,16 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       // execFile's default error includes the entire command, including the user's query.
       const e = error as NodeJS.ErrnoException & { stderr?: string; killed?: boolean }
       if (e.code === "ENOENT") throw new Error("Cannot start rust-rag. Check RUST_RAG_BIN and the project path.")
+      if (command === "index") {
+        // Never replay the operation automatically or reveal CLI diagnostics.
+        // A fresh run can replace an interrupted manual checkpoint.
+        const reason = e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output exceeded 1 MiB"
+          : e.killed ? "timed out or was terminated" : "failed"
+        throw new Error(`rust-rag index ${reason}. Check project trust, rust-rag plugins list and rust-rag status in a terminal. Review any missing plugin approvals. For a resumable checkpoint, run rust-rag index --resume.`)
+      }
       if (e.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") throw new Error("rust-rag output exceeded 1 MiB. Try fewer passages.")
       if (e.killed) throw new Error(`rust-rag ${command} timed out or was terminated.`)
       if (selected?.requiresTrust) throw new Error(`rust-rag ${command} failed. Check project trust and configuration in a terminal.`)
-      if (command === "index") throw new Error("rust-rag index failed. Run rust-rag index in a terminal for details.")
       const reason = e.stderr?.trim().slice(0, 4096) || `exit code ${e.code ?? "unknown"}`
       throw new Error(`rust-rag ${command} failed. ${reason}`)
     }
@@ -346,7 +356,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       if (typeof answer !== "string" || !Array.isArray(sources)) {
         throw new Error("Invalid answer from rust-rag ask.")
       }
-      if ((input?.verify === true || verification !== undefined) && !verificationStatuses.has(verification)) {
+      if (((input && "verify" in input && input.verify === true) || verification !== undefined) && !verificationStatuses.has(verification)) {
         throw new Error("Invalid verification status from rust-rag ask.")
       }
       // Older CLIs omit citations and return all sources.
@@ -470,9 +480,11 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       }),
       ...(process.env.RUST_RAG_ENABLE_INDEX === "1" && {
         rag_index: tool({
-          description: "Refresh the index only on explicit request. With vector or hybrid retrieval this sends documents to the embedding endpoint.",
-          args: {},
-          execute: (_, context) => invoke("index", context),
+          description: "Refresh the index only on explicit request. This may contact approved source plugins and send documents to the embedding endpoint. Check rag_status before retrying an interrupted refresh.",
+          args: {
+            resume: tool.schema.boolean().optional().describe("Set true to resume a compatible manual checkpoint. Defaults to false, which starts a fresh incremental pass."),
+          },
+          execute: (args, context) => invoke("index", context, args),
         }),
       }),
     },

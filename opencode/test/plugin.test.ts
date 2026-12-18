@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test"
 import { tool, type PluginInput, type ToolContext } from "@opencode-ai/plugin"
 import RustRag from "../rust-rag.ts"
 
-async function setup(t: TestContext, enableIndex = false) {
+async function setup(t: TestContext, enableIndex: boolean | "project" = false) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "rust rag ")))
   t.after(() => rm(directory, { recursive: true, force: true }))
   const binary = join(directory, "mock CLI")
@@ -33,14 +33,11 @@ else switch (argv.at(-1)) {
   const env = process.env
   try {
     process.env = { ...env, RUST_RAG_BIN: binary }
-    const worktree = enableIndex ? parse(directory).root : directory
-    if (enableIndex) {
-      process.env.RUST_RAG_ENABLE_INDEX = "1"
-      process.env.RUST_RAG_CONFIG = "custom config.toml"
-    } else {
-      delete process.env.RUST_RAG_ENABLE_INDEX
-      delete process.env.RUST_RAG_CONFIG
-    }
+    const worktree = enableIndex === true ? parse(directory).root : directory
+    if (enableIndex) process.env.RUST_RAG_ENABLE_INDEX = "1"
+    else delete process.env.RUST_RAG_ENABLE_INDEX
+    if (enableIndex === true) process.env.RUST_RAG_CONFIG = "custom config.toml"
+    else delete process.env.RUST_RAG_CONFIG
     const hooks = await RustRag({
       directory: enableIndex ? directory : join(directory, "subdirectory"),
       worktree,
@@ -141,6 +138,38 @@ test("opt-in indexing resolves config in a non-Git project", unix, async (t) => 
   assert.deepEqual(JSON.parse(String(output)).argv, ["--config", join(directory, "custom config.toml"), "--json", "index"])
 })
 
+test("rag_index accepts only a boolean resume and preserves project trust checks", unix, async t => {
+  const { tools, context, directory } = await setup(t, "project")
+  const schema = tool.schema.object(tools.rag_index.args)
+  assert.ok(!schema.safeParse({ resume: "true" }).success)
+  assert.ok(!schema.safeParse({ resume: 1 }).success)
+  for (const input of [{}, { resume: false }, { resume: true }]) {
+    const result = await tools.rag_index.execute(schema.parse(input), context)
+    assert.deepEqual(JSON.parse(String(result)).argv, [
+      "--config", join(directory, "rag.toml"), "--require-trust", "--json", "index",
+      ...(input.resume ? ["--resume"] : []),
+    ])
+  }
+})
+
+test("an interrupted project resume never starts a fresh pass or exposes private diagnostics", unix, async t => {
+  const { tools, context, directory } = await setup(t, "project")
+  await writeFile(join(directory, "mock CLI"), `#!/usr/bin/env node
+if (process.argv.at(-2) === "trust") console.log(JSON.stringify({ trusted: true, revision: "c".repeat(64) }))
+else if (process.argv.at(-1) === "--resume") {
+  console.error("private URL, document and token")
+  console.log("private output")
+  process.exitCode = 1
+} else console.log('{"unexpected":"fresh index"}')
+`)
+  await assert.rejects(tools.rag_index.execute({ resume: true }, context), error => {
+    assert.ok(error instanceof Error)
+    assert.match(error.message, /project trust.*rust-rag plugins list.*rust-rag status.*approvals.*rust-rag index --resume/)
+    assert.doesNotMatch(error.message, /private|URL|document|token|fresh index/)
+    return true
+  })
+})
+
 async function mockIndex(t: TestContext, script: string) {
   const { directory, context, controller, tools } = await setup(t, true)
   const env = process.env
@@ -202,7 +231,9 @@ test("index bounds stdout and reports failure without private diagnostics", unix
     if (process.env.RUST_RAG_PROGRESS === "never") console.log("x".repeat(1024 * 1024))
     else process.exitCode = 1
   `)
-  await assert.rejects(index(), { message: "rust-rag index failed. Run rust-rag index in a terminal for details." })
+  await assert.rejects(index(), {
+    message: "rust-rag index failed. Check project trust, rust-rag plugins list and rust-rag status in a terminal. Review any missing plugin approvals. For a resumable checkpoint, run rust-rag index --resume.",
+  })
   assert.equal(updates[0].metadata?.stage, "failed")
   process.env.RUST_RAG_PROGRESS = "never"
   await assert.rejects(index(), /exceeded 1 MiB/)
