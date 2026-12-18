@@ -300,24 +300,25 @@ fn chat_accounts_for_escaped_json_and_returns_only_sent_sources() -> Result<()> 
     assert!(body.get("max_tokens").is_none() && body.get("max_completion_tokens").is_none());
     let messages = &body["messages"];
     assert!(messages.to_string().len() + 8 <= 650);
-    let content: Value = serde_json::from_str(messages[1]["content"].as_str().unwrap())?;
-    assert_eq!(content["question"], question);
+    let content = messages[1]["content"].as_str().unwrap();
+    assert!(content.ends_with(&format!("Question: {question}\nAnswer:")));
     assert_eq!(sources.len(), 2);
     assert_eq!((sources[0].id, sources[1].id), (1, 2));
     assert_eq!(sources[0].text, short);
     let partial = &sources[1].text;
     assert!(partial.contains('🦀') && partial.len() < long.len() && long.starts_with(partial));
     assert_eq!(sources[1].end_line, partial.lines().count());
+    // Compact prompts still transmit the question in full, separate from
+    // quoted evidence. Check both the text and the citation ordering.
+    let quoted = partial.replace('\n', "\n> ");
     assert_eq!(
-        content["excerpts"],
-        json!([
-            {"source":"[1]", "text":short}, {"source":"[2]", "text":partial}
-        ])
+        content,
+        format!("Documents:\n[1]\n> {short}\n\n[2]\n> {quoted}\n\nQuestion: {question}\nAnswer:")
     );
 
     // Exactly enough space for the question and its envelope, but no evidence.
     let mut empty = messages.clone();
-    empty[1]["content"] = Value::String(json!({"question":question,"excerpts":[]}).to_string());
+    empty[1]["content"] = json!(format!("Documents:\nQuestion: {question}\nAnswer:"));
     let setting = format!("context_limit = {}", empty.to_string().len() + 8);
     let rag = p.open("chat", &setting, "")?;
     assert_rejected(p.record(|| rag.ask(question, None)));

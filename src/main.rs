@@ -94,8 +94,14 @@ enum Operation {
     Context,
     /// Check an assembled OpenCode prompt from stdin and fit only its RAG part.
     Fit,
-    /// Generate a cited answer from retrieved passages.
-    Ask(Query),
+    /// Answer a question from the index. Include relevant sources when useful.
+    Ask {
+        #[command(flatten)]
+        query: Query,
+        /// Override ask.citations for this question.
+        #[arg(long, value_enum)]
+        citations: Option<rust_rag::CitationMode>,
+    },
     /// Show database statistics and check index settings.
     Status,
 }
@@ -244,6 +250,13 @@ fn load(cli: &Cli) -> Result<Config> {
         selected.requires_trust = false;
     }
     let mut cfg = selected.load()?;
+    if let Operation::Ask {
+        citations: Some(mode),
+        ..
+    } = cli.command
+    {
+        cfg.ask.citations = mode;
+    }
     let cwd = std::env::current_dir()?;
     if !cli.roots.is_empty() {
         cfg.paths.roots = cli.roots.iter().map(|p| cwd.join(p)).collect();
@@ -544,14 +557,17 @@ database = ".rust-rag/index.sqlite3"
             }
             print!("{}", result.context);
         }
-        Operation::Ask(args) => {
+        Operation::Ask { query: args, .. } => {
             let result = rag.ask(&args.query, args.top_k)?;
             if cli.json {
                 return print_json(&result);
             }
-            println!("{}\n", result.answer);
-            for hit in result.sources {
-                print_source(&hit);
+            println!("{}", result.answer);
+            if !result.citations.is_empty() {
+                println!();
+                for id in result.citations {
+                    print_source(&result.sources[id - 1]);
+                }
             }
         }
     }

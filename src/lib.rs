@@ -9,6 +9,7 @@
 //! }
 //! # Ok(()) }
 //! ```
+mod answer;
 mod budget;
 pub mod cache;
 mod chunk;
@@ -18,6 +19,7 @@ pub mod diagnostics;
 pub mod discovery;
 mod extract;
 mod fit;
+mod focus;
 mod http;
 mod index;
 mod injection;
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
-pub use config::{Config, Mode};
+pub use config::{CitationMode, Config, Mode};
 pub use fit::{FitRequest, Fitted};
 pub use index::{IndexReport, Skipped};
 pub use injection::InjectedContext;
@@ -55,6 +57,9 @@ pub struct IndexOptions {
 #[derive(Debug, Serialize)]
 pub struct Answer {
     pub answer: String,
+    /// Source IDs for display, in order of first mention.
+    pub citations: Vec<usize>,
+    /// All evidence sent to chat, including uncited excerpts for auditing.
     pub sources: Vec<Hit>,
 }
 
@@ -163,13 +168,14 @@ impl Rag {
 
     /// Send only the selected passages and question to the chat endpoint.
     pub fn ask(&self, question: &str, top_k: Option<usize>) -> Result<Answer> {
-        let mut sources = self.search(question, top_k)?;
+        let mut sources = search::for_answer(&self.config, question, top_k)?;
+        let mode = self.config.ask.citations;
         let answer = if sources.is_empty() {
             "No matching passages found in the index.".to_owned()
         } else {
             let remote = model::Remote::new(&self.config, &self.config.chat, "chat")?;
-            remote.answer(question, &mut sources)?
+            remote.answer(question, &mut sources, mode)?
         };
-        Ok(Answer { answer, sources })
+        Ok(answer::render(answer, sources, mode))
     }
 }

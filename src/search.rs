@@ -42,6 +42,10 @@ fn keywords(db: &Connection, query: &str, limit: usize, stop_words: &[String]) -
         return Ok(vec![]);
     }
     let expression = words.into_iter().collect::<Vec<_>>().join(" OR ");
+    match_terms(db, &expression, limit)
+}
+
+fn match_terms(db: &Connection, expression: &str, limit: usize) -> Result<Ranked> {
     let mut stmt = db.prepare(
         "SELECT rowid, -rank FROM terms WHERE terms MATCH ?1 ORDER BY rank, rowid LIMIT ?2",
     )?;
@@ -95,12 +99,176 @@ fn fuse(a: Ranked, b: Ranked, limit: usize) -> Ranked {
     rank(scores.into_iter().collect(), limit)
 }
 
+// Keep quoted filenames with spaces intact. Quoting also permits literal
+// lookups for language keywords that are ordinary words in English.
+fn question_parts(query: &str) -> impl Iterator<Item = (bool, &str)> {
+    query
+        .split(['"', '`'])
+        .enumerate()
+        .map(|(i, part)| (i % 2 == 1, part))
+}
+
+// The embedding API and the reranker always receive the original question.
+// Keep identifiers intact and preserve abbreviations that overlap stop words.
+pub(crate) fn answer_words(query: &str) -> Vec<String> {
+    // Reuse the built-in defaults independently of injection-only overrides.
+    let stop = crate::config::DEFAULT_STOP_WORDS.split_whitespace();
+    let filler = "about am been being its some they those us were";
+    let stop: BTreeSet<_> = stop.chain(filler.split_whitespace()).collect();
+    let verbs = "describe explain find give mean means show tell";
+    let mut words = BTreeSet::new();
+    let mut secondary = BTreeSet::new();
+    let terms = question_parts(query).flat_map(|(literal, part)| {
+        part.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .map(move |word| (literal, word))
+    });
+    for (literal, token) in terms {
+        if words.len() == 64 {
+            break;
+        }
+        let token = token.trim_matches('_');
+        if token.is_empty() {
+            continue;
+        }
+        let word = token.to_lowercase();
+        if literal || (token.len() > 1 && token.chars().all(char::is_uppercase)) {
+            words.insert(word);
+        } else if verbs.split_whitespace().any(|v| v == word) {
+            secondary.insert(word);
+        } else if !stop.contains(word.as_str()) {
+            words.insert(word);
+        }
+    }
+    // A word like "mean" is itself a valid subject when used alone.
+    if words.is_empty() {
+        words = secondary;
+    }
+    words.into_iter().collect()
+}
+
+// The index stores paths separately from FTS content. Only inspect the files
+// table for explicit filenames. Never add path metadata to the scoring text.
+fn named_files(db: &Connection, query: &str, limit: usize) -> Result<BTreeSet<i64>> {
+    let names: BTreeSet<_> = question_parts(query)
+        .flat_map(|(literal, part)| part.split(move |c: char| !literal && c.is_whitespace()))
+        .map(|s| {
+            s.trim_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.'))
+                .trim_end_matches('.')
+        })
+        .filter(|s| {
+            s.rsplit_once('.').is_some_and(|(stem, ext)| {
+                !stem.is_empty()
+                    && ext.starts_with(char::is_alphabetic)
+                    && ext.chars().all(char::is_alphanumeric)
+            })
+        })
+        .map(|s| s.replace('\\', "/").trim_start_matches("./").to_lowercase())
+        .take(8)
+        .collect();
+    let mut files = BTreeSet::new();
+    if names.is_empty() {
+        return Ok(files);
+    }
+    let mut stmt = db.prepare("SELECT id, path FROM files ORDER BY path")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path = row.get_ref(1)?.as_str()?.replace('\\', "/").to_lowercase();
+        if names.iter().any(|name| {
+            path.strip_suffix(name)
+                .is_some_and(|p| p.is_empty() || p.ends_with('/'))
+        }) {
+            files.insert(row.get(0)?);
+            if files.len() == limit {
+                break;
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn answer_keywords(db: &Connection, query: &str, limit: usize, min_ratio: f64) -> Result<Ranked> {
+    // Quoted underscore-separated terms form adjacent phrases under unicode61.
+    let words: Vec<_> = answer_words(query)
+        .into_iter()
+        .map(|s| format!("\"{s}\""))
+        .collect();
+    let mut scores = HashMap::new();
+    if !words.is_empty() {
+        // Keep BM25 ordering within each tier. Complete coverage of the
+        // informative terms beats repeating just one term many times.
+        // FTS5 gives very common terms a tiny positive IDF. A shared word
+        // alone can otherwise bring an unrelated document into the answer.
+        // Compare raw scores before boosting complete and named-file matches.
+        let matches = match_terms(db, &words.join(" OR "), limit)?;
+        let minimum = matches.first().map_or(0.0, |(_, best)| best * min_ratio);
+        for (id, score) in matches {
+            if words.len() == 1 || score >= minimum {
+                scores.insert(id, score / (1.0 + score));
+            }
+        }
+        if words.len() > 1 {
+            for (id, score) in match_terms(db, &words.join(" AND "), limit)? {
+                scores.insert(id, 1.0 + score / (1.0 + score));
+            }
+        }
+    }
+    let files = named_files(db, query, limit)?;
+    if !files.is_empty() {
+        let mut missing = files.clone();
+        let mut owner = db.prepare("SELECT file_id FROM chunks WHERE id = ?1")?;
+        for (id, score) in &mut scores {
+            let file = owner.query_row([id], |r| r.get::<_, i64>(0))?;
+            if files.contains(&file) {
+                *score += 2.0;
+                missing.remove(&file);
+            }
+        }
+        // A filename need not appear in its own content. Use just the first
+        // chunk of each named file when none of its passages matched.
+        let mut first =
+            db.prepare("SELECT id FROM chunks WHERE file_id = ?1 ORDER BY id LIMIT 1")?;
+        for file in missing {
+            if let Some(row) = first.query([file])?.next()? {
+                scores.insert(row.get(0)?, 2.0);
+            }
+        }
+    }
+    Ok(rank(scores.into_iter().collect(), limit))
+}
+
+enum Purpose<'a> {
+    Search,
+    Automatic(&'a [String]),
+    Answer,
+}
+
+pub(crate) fn for_answer(cfg: &Config, query: &str, k: Option<usize>) -> Result<Vec<Hit>> {
+    lookup(
+        cfg,
+        query,
+        k,
+        cfg.tokenizer_bytes()?.as_deref(),
+        Purpose::Answer,
+    )
+}
+
 pub(crate) fn retrieve(
     cfg: &Config,
     query: &str,
     k: Option<usize>,
     tokenizer: Option<&[u8]>,
     automatic_stop_words: Option<&[String]>,
+) -> Result<Vec<Hit>> {
+    let purpose = automatic_stop_words.map_or(Purpose::Search, Purpose::Automatic);
+    lookup(cfg, query, k, tokenizer, purpose)
+}
+
+fn lookup(
+    cfg: &Config,
+    query: &str,
+    k: Option<usize>,
+    tokenizer: Option<&[u8]>,
+    purpose: Purpose<'_>,
 ) -> Result<Vec<Hit>> {
     let final_limit = cfg.top_k(k)?;
     let target = if cfg.reranker.enabled {
@@ -125,7 +293,19 @@ pub(crate) fn retrieve(
         limit
     };
     let lexical = if mode != Mode::Vector {
-        keywords(&tx, query, pool, automatic_stop_words.unwrap_or_default())?
+        match purpose {
+            Purpose::Search => keywords(&tx, query, pool, &[])?,
+            Purpose::Automatic(stop) => keywords(&tx, query, pool, stop)?,
+            Purpose::Answer => {
+                // A configured reranker gets the whole candidate pool.
+                let ratio = if cfg.reranker.enabled {
+                    0.0
+                } else {
+                    cfg.ask.min_lexical_ratio
+                };
+                answer_keywords(&tx, query, pool, ratio)?
+            }
+        }
     } else {
         vec![]
     };
@@ -138,7 +318,10 @@ pub(crate) fn retrieve(
     };
     // Apply the cosine threshold *before* fusion. A low-confidence vector
     // match can't earn a rank boost, but a lexical match remains eligible.
-    if automatic_stop_words.is_some() && cfg.adaptive.enabled && cfg.adaptive.min_cosine > -1.0 {
+    if matches!(purpose, Purpose::Automatic(_))
+        && cfg.adaptive.enabled
+        && cfg.adaptive.min_cosine > -1.0
+    {
         semantic.retain(|&(_, score)| score >= cfg.adaptive.min_cosine);
     }
     let candidates = match mode {
@@ -191,4 +374,105 @@ pub(crate) fn retrieve(
         hits = selected;
     }
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn corpus(files: &[(&str, &[&str])]) -> Result<Connection> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        for (path, texts) in files {
+            db.execute("INSERT INTO files(path, digest) VALUES (?1, '')", [path])?;
+            let file = db.last_insert_rowid();
+            for text in *texts {
+                db.execute(
+                    "INSERT INTO chunks(file_id, text, location, start_line, end_line)
+                     VALUES (?1, ?2, '', 1, 1)",
+                    params![file, text],
+                )?;
+            }
+        }
+        Ok(db)
+    }
+
+    #[test]
+    fn answer_terms_avoid_question_noise_but_keep_identifiers() -> Result<()> {
+        assert_eq!(answer_words("What does IT mean?"), ["it"]);
+        assert_eq!(answer_words("Explain is_enabled"), ["is_enabled"]);
+        assert_eq!(answer_words("What does `as` do?"), ["as"]);
+        assert_eq!(answer_words("Déploiement 版本"), ["déploiement", "版本"]);
+        let db = corpus(&[
+            ("noise.md", &["What is the mean? Is logging enabled?"]),
+            ("flags.md", &["is_enabled controls the flag."]),
+        ])?;
+        assert!(answer_keywords(&db, "What is the quorum?", 5, 0.0)?.is_empty());
+        assert_eq!(answer_keywords(&db, "What is is_enabled?", 5, 0.0)?[0].0, 2);
+        // The conventional keyword search still accepts the individual words.
+        assert!(!keywords(&db, "What is the quorum?", 5, &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn complete_lexical_coverage_beats_repeated_partial_matches() -> Result<()> {
+        let db = corpus(&[
+            ("noise.md", &["release release release release"]),
+            (
+                "guide.md",
+                &["Before a production release rotate all signing keys."],
+            ),
+        ])?;
+        let hits = answer_keywords(&db, "How do we rotate release keys?", 1, 0.0)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn incidental_common_words_need_not_connect_unrelated_passages() -> Result<()> {
+        let db = corpus(&[
+            (
+                "access.md",
+                &["The visitor badge permits access to the courtyard."],
+            ),
+            ("keys.md", &["To rotate an access key, restart the agent."]),
+            ("hours.md", &["Opening hours are posted at reception."]),
+        ])?;
+        let question = "Which areas can visitors access with a badge?";
+        let ratio = Config::default().ask.min_lexical_ratio;
+        let hits = answer_keywords(&db, question, 5, ratio)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 1);
+        assert_eq!(answer_keywords(&db, question, 5, 0.0)?.len(), 2);
+        assert_eq!(answer_keywords(&db, "access", 5, ratio)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_filenames_match_locally_and_prefer_matching_passages() -> Result<()> {
+        let db = corpus(&[
+            (
+                "/repo/docs/guide.md",
+                &["See api/backoff.rs for retry_delay."],
+            ),
+            ("/repo/old/backoff.rs", &["legacy implementation"]),
+            ("/repo/api/backoff.rs", &["license", "fn retry_delay() {}"]),
+            ("/repo/Release Guide.md", &["Packaging notes"]),
+        ])?;
+        assert_eq!(
+            answer_keywords(&db, "Where is `api/backoff.rs`?", 1, 0.0)?[0].0,
+            3
+        );
+        assert_eq!(
+            answer_keywords(&db, r"Explain API\BACKOFF.RS retry_delay", 5, 0.0)?[0].0,
+            4
+        );
+        assert_eq!(
+            answer_keywords(&db, r#"Find "Release Guide.md""#, 1, 0.0)?[0].0,
+            5
+        );
+        assert!(answer_keywords(&db, "is this 1.5?", 5, 0.0)?.is_empty());
+        Ok(())
+    }
 }

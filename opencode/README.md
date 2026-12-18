@@ -119,10 +119,14 @@ The JSON response contains `context`, the initial number of `chunks` and a `skip
 | --- | --- | --- |
 | `rag_status` | None | Inspect the local index |
 | `rag_search` | `query`, optional `top_k` | Retrieve excerpts and source locations |
-| `rag_ask` | `query`, optional `top_k` | Send a question and retrieved passages to Rust RAG's chat model for a cited answer |
+| `rag_ask` | `query`, optional `top_k` | Ask Rust RAG's chat model and return its answer and selected sources |
 | `rag_index` | None | Refresh the index when explicitly enabled |
 
 Tool queries must contain text. `top_k` accepts 1–50 and uses `reranker.top_k` if enabled and configured, otherwise `retrieval.top_k`. Each call runs without a shell and returns JSON. The adapter limits manual tool output to 1 MiB and manual tool execution to 3 minutes, or 30 minutes for indexing. For larger jobs run `rust-rag index` in the terminal.
+
+`rag_ask` honors [`ask.citations`](../README.md#answers-and-citations). The default `auto` asks for direct answers to simple questions and citations for substantive claims or on request. The plugin forwards only sources selected for display, preserving their IDs. Older CLIs without a `citations` field return all sources. Tool results can include local paths and excerpts visible to OpenCode's provider. Use `rust-rag --json ask` in the terminal to inspect all evidence locally.
+
+Automatic context injection runs separately. Its guidance also asks OpenCode to skip unnecessary citations. OpenCode's own model decides how to present the final answer.
 
 While `rag_index` runs, OpenCode's tool status shows the current stage, processed files, percentage, new chunks, ETA when available, and error or oversized counts. Hosts that lack live tool metadata still receive the final JSON report. The plugin reads [indexing progress](../README.md#indexing-progress-and-tracing) separately from the result. It limits status updates to known stages and numeric fields. For local filenames, failure details and request timings, run `rust-rag index --trace` in the project terminal.
 

@@ -472,7 +472,11 @@ pub fn doctor(mut cfg: Config, online: bool) -> Report {
         report.add("chat", Skip, "Chat model for rust-rag ask is unconfigured.");
     } else {
         check_model(&mut report, &cfg, "chat", &cfg.chat, &shared, || {
-            Remote::new(&cfg, &cfg.chat, "chat")?.answer(QUERY, &mut vec![sample()])?;
+            Remote::new(&cfg, &cfg.chat, "chat")?.answer(
+                QUERY,
+                &mut vec![sample()],
+                cfg.ask.citations,
+            )?;
             Ok(())
         });
     }

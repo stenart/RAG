@@ -1,6 +1,6 @@
 # Rust RAG for OpenCode
 
-Search documents and code from a Rust library, a command line, or OpenCode. The index lives in a SQLite file. You can search offline, use an OpenAI-compatible embedding model, or combine keyword and vector results. The `ask` command sends retrieved excerpts to a chat model and returns the answer with numbered sources.
+Search documents and code from a Rust library, a command line, or OpenCode. The index lives in a SQLite file. You can search offline, use an OpenAI-compatible embedding model, or combine keyword and vector results. The `ask` command sends selected excerpts to a chat model and shows numbered sources when the answer cites them.
 
 See the [project roadmap](roadmap.md) for planned work, linked issues, and completed features.
 
@@ -228,7 +228,36 @@ rust-rag --json search -- "retry_delay"
 
 The client posts arrays of strings to `/embeddings` and validates indexed float vectors. It stores them as little-endian floats. Vector search scans the index, so latency grows with the number and size of vectors. This design suits local projects and document collections.
 
-In any mode, `ask` posts the question and selected excerpts to `/chat/completions` using non-streaming messages. It keeps file paths in the local citation map. With no matches it returns a local message and skips chat. Use `top_k` from 1 to 50 and choose a chunk size and count that fit the chat context. Always check model citations against the retrieved excerpts.
+### Answers and citations
+
+By default, `ask` asks the model to answer simple questions directly, cite substantive claims and include citations when you request them. Change the policy for one question with `--citations` or set the default in your TOML file. No reindexing is required.
+
+```sh
+rust-rag ask "Who maintains the catalog?"
+rust-rag ask --citations always "How do the two retention policies differ?"
+rust-rag ask --citations never "Summarize the deployment procedure."
+rust-rag --json ask "What are the exceptions to the policy?"
+```
+
+```toml
+[ask]
+citations = "auto"
+min_lexical_ratio = 0.001
+```
+
+| `ask.citations` | What you see |
+| --- | --- |
+| `auto` | The model decides which claims need attribution. The CLI lists only sources referenced by valid markers such as `[2]` or `[1, 3]`. |
+| `always` | Requests inline citations. If the model supplies none, the CLI lists all passages sent to chat for review. |
+| `never` | Requests an uncited answer and hides recognized citation markers and the source list. |
+
+Use `--json` to audit any mode. The `sources` array contains all passages sent to chat, including their local paths and adjusted line ranges. The `citations` array holds the source IDs selected for display. A citation links to a passage. Check the passage to verify the model's interpretation.
+
+In lexical and hybrid retrieval, `ask` filters common English question words and favors matches covering all key terms. It preserves uppercase abbreviations and code identifiers. Quote a literal keyword or a filename containing spaces, such as `"Release Guide.md"`. Explicit filenames can match indexed paths locally. Embeddings and reranking still use the original question. Use `-k` to request 1–50 passages.
+
+To reduce unrelated context, `ask.min_lexical_ratio` drops partial keyword matches scoring below a fraction of the best raw BM25 score. The default `0.001` drops matches below 0.1% of the best score. Set it to `0` to retain weak matches or increase it up to `1` for stricter filtering. A configured reranker gets the full candidate pool. This setting leaves vector scores and manual `search` unchanged.
+
+With matches, `ask` makes a single non-streaming request to `/chat/completions`. It quotes each passage as untrusted text and places your full question last. When space permits, each passage has a file label, line range and any page or sheet information. The CLI resolves file labels to paths locally. Paths already in your question or document text are still sent. With no matches, `ask` skips chat and reports that it found no evidence.
 
 ### System certificates and proxies
 
@@ -366,7 +395,7 @@ With a single shared window, set only the top-level value. The `[embeddings]`, `
 | Embeddings | Sum the remote counts, local counts with special tokens, or byte counts plus two per input. Split at the window or `embedding_batch_size`, whichever comes first. Reject a single oversized chunk or query before calling `/embeddings`. |
 | Native reranking | Sum the query count, document count and four framing tokens for each pair. Split the candidate list as needed. If one pair is too large, shorten only the scoring copy of that document. |
 | Chat reranking | Budget the serialized messages including scoring instructions and escaped JSON. Split batches or shorten the scoring copy as above. |
-| `ask` | Preserve the question and instructions. Pack the highest-ranked evidence first, shortening the final excerpt if necessary. Return exactly the sources the model saw. Stop if no evidence fits. |
+| `ask` | Preserve the question and shorten instructions in small windows. Fit passages in rank order, keeping text around matching terms when possible. An oversized first passage leaves room for a second if both fit. Stop if no evidence fits. |
 | OpenCode | Recheck the assembled chat request after each tool round. Shrink or remove only the injected reference block. See [provider support](opencode/README.md#dynamic-context-budget). |
 
 Chat accounting includes eight extra tokens for framing. The server decides how many tokens it can generate in the remaining space. To leave more room for answers, reduce the optional RAG block ceiling or the number of excerpts. If an embedding input cannot fit on its own, reduce `chunking.size` and reindex. If a query cannot fit, shorten it.
@@ -455,7 +484,7 @@ The plugin also registers `rag_status`, `rag_search` and `rag_ask`. Set `RUST_RA
 
 ## Library and tests
 
-The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer` and `sources`. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
+The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer`, `citations` and `sources`. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
 
 ```sh
 cargo fmt --all -- --check

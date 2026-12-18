@@ -19,6 +19,7 @@ pub struct Config {
     pub files: Files,
     pub chunking: Chunking,
     pub retrieval: Retrieval,
+    pub ask: AskSettings,
     pub adaptive: crate::relevance::Adaptive,
     pub deduplication: crate::relevance::Deduplication,
     pub cache: crate::cache::CacheSettings,
@@ -108,6 +109,36 @@ pub struct Retrieval {
     pub top_k: usize,
 }
 
+/// How the chat model should attribute the evidence behind an answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum CitationMode {
+    /// Cite substantive claims and explicit source requests. Keep simple answers clean.
+    #[default]
+    Auto,
+    /// Request citations and always show a source list when there is evidence.
+    Always,
+    /// Request an answer without citations and suppress the source list.
+    Never,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AskSettings {
+    pub citations: CitationMode,
+    /// Drop incidental partial keyword matches relative to the strongest BM25 score.
+    pub min_lexical_ratio: f64,
+}
+
+impl Default for AskSettings {
+    fn default() -> Self {
+        Self {
+            citations: CitationMode::Auto,
+            min_lexical_ratio: 0.001,
+        }
+    }
+}
+
 /// Presentation settings for automatic OpenCode context. These never change the index.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -122,6 +153,8 @@ pub struct Injection {
     pub stop_words: Vec<String>,
 }
 
+pub(crate) const DEFAULT_STOP_WORDS: &str = "a an and are as at be by can could did do does for from has have how i in is it me my of on or our please should that the their there these this to was we what when where which who why will with would you your";
+
 impl Default for Injection {
     fn default() -> Self {
         Self {
@@ -132,8 +165,10 @@ impl Default for Injection {
             max_context_chars: 6000,
             max_context_tokens: None,
             min_score: None,
-            stop_words: "a an and are as at be by can could did do does for from has have how i in is it me my of on or our please should that the their there these this to was we what when where which who why will with would you your"
-                .split_whitespace().map(str::to_owned).collect(),
+            stop_words: DEFAULT_STOP_WORDS
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
         }
     }
 }
@@ -264,6 +299,7 @@ impl Default for Config {
             files: Files::default(),
             chunking: Chunking::default(),
             retrieval: Retrieval::default(),
+            ask: AskSettings::default(),
             adaptive: Default::default(),
             deduplication: Default::default(),
             cache: Default::default(),
@@ -482,6 +518,10 @@ impl Config {
         self.top_k(self.injection.top_k)?;
         self.top_k(Some(self.retrieval.top_k))?;
         self.top_k(self.reranker.top_k)?;
+        ensure!(
+            (0.0..=1.0).contains(&self.ask.min_lexical_ratio),
+            "ask.min_lexical_ratio must be between 0 and 1"
+        );
         ensure!(
             (1..=200).contains(&self.reranker.candidates),
             "reranker.candidates must be 1..=200"

@@ -41,6 +41,14 @@ overlap = 150
 mode = "lexical"
 top_k = 5
 
+[ask]
+# auto lets the model omit citations for simple answers. Use always to show
+# sources on every grounded answer or never to hide them. JSON keeps the evidence.
+citations = "auto"
+# Ignore very weak partial keyword matches. Set to 0 to keep all candidates.
+# This filter is skipped when the reranker is enabled.
+min_lexical_ratio = 0.001
+
 # Automatic context only. Manual search and ask bypass these filters.
 [adaptive]
 enabled = true

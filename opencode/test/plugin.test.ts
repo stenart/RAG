@@ -77,6 +77,23 @@ test("preserves arbitrary queries, project cwd, -- separator, and top-k defaults
   }
 })
 
+test("rag_ask keeps cited IDs, omits uncited evidence and supports legacy replies", unix, async t => {
+  const { tools, context, directory } = await setup(t, true)
+  // Echo the fixture from the final query argument as the CLI response.
+  await writeFile(join(directory, "mock CLI"), "#!/usr/bin/env node\nconsole.log(process.argv.at(-1))\n")
+  const invoke = async (reply: object, command = "rag_ask") =>
+    JSON.parse(String(await tools[command].execute({ query: JSON.stringify(reply) }, context)))
+  const sources = [{ id: 1, text: "Other evidence" }, { id: 2, text: "The region is Helsinki." }]
+  const cited = { answer: "Helsinki [2]", sources, citations: [2] }
+  assert.deepEqual(await invoke(cited), { ...cited, sources: [sources[1]] })
+  const concise = { answer: "Helsinki", sources, citations: [] }
+  assert.deepEqual(await invoke(concise), { ...concise, sources: [] })
+  const legacy = { answer: "Helsinki", sources }
+  assert.deepEqual(await invoke(legacy), legacy)
+  assert.deepEqual(await invoke(cited, "rag_search"), cited)
+  await assert.rejects(invoke({ ...cited, citations: ["2"] }), /Invalid citation data/)
+})
+
 test("opt-in indexing resolves config in a non-Git project", unix, async (t) => {
   const { tools, context, directory } = await setup(t, true)
   const output = await tools.rag_index.execute({}, context)
