@@ -49,6 +49,35 @@ else switch (argv.at(-1)) {
   }
 }
 
+test("there is one callable export and a missing CLI does not prevent registration", async t => {
+  const module = await import("../rust-rag.ts")
+  assert.deepEqual(Object.keys(module), ["default"])
+  const directory = await mkdtemp(join(tmpdir(), "rust rag missing "))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const env = process.env
+  const logs: unknown[] = []
+  try {
+    process.env = { ...env, RUST_RAG_BIN: join(directory, "private executable") }
+    delete process.env.RUST_RAG_CONFIG
+    delete process.env.RUST_RAG_ENABLE_INDEX
+    const hooks = await module.default({
+      directory, worktree: directory,
+      client: { app: { log: (entry: unknown) => {
+        logs.push(entry)
+        throw new Error("logging unavailable")
+      } } },
+    } as unknown as PluginInput)
+    assert.deepEqual(Object.keys(hooks.tool!).sort(), ["rag_ask", "rag_search", "rag_status"])
+    assert.deepEqual(logs, [{ body: {
+      service: "rust-rag", level: "info", message: "Rust RAG loaded. Tools: rag_status, rag_search, rag_ask.",
+    } }])
+    const context = { abort: new AbortController().signal } as ToolContext
+    await assert.rejects(hooks.tool!.rag_status.execute({}, context), /RUST_RAG_BIN.*config-path/)
+  } finally {
+    process.env = env
+  }
+})
+
 test("registers three read tools and validates queries through the plugin SDK", async (t) => {
   const { tools } = await setup(t)
   assert.deepEqual(Object.keys(tools).sort(), ["rag_ask", "rag_search", "rag_status"])

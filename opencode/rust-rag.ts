@@ -137,7 +137,7 @@ async function probe(cwd: string, binary: string, argv: string[], signal?: Abort
     const request = run(binary, argv, {
       cwd, signal, timeout: 3000, killSignal: "SIGKILL", windowsHide: true, maxBuffer: 128 * 1024,
     })
-    request.child.stdin?.end()
+    request.child.stdin?.on("error", () => {}).end()
     return JSON.parse((await request).stdout)
   } catch {
     signal?.throwIfAborted()
@@ -281,16 +281,21 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
     }
   }
 
+  // Logging is optional on older hosts. It must not block plugin startup or
+  // expose prompts, provider responses, paths, or CLI diagnostics.
+  async function log(level: "info" | "warn", message: string) {
+    try {
+      await client?.app?.log?.({ body: { service: "rust-rag", level, message } })
+    } catch {}
+  }
+
   async function retrieve(question: string): Promise<string> {
     try {
       const { context } = await readJson("context", question)
       if (typeof context !== "string") throw new Error("invalid context")
       return context
     } catch {
-      // Do not log prompts, provider responses, paths, or CLI diagnostics.
-      void client?.app?.log({
-        body: { service: "rust-rag", level: "warn", message: "Automatic retrieval failed or timed out. Continuing without references. Check rust-rag context." },
-      }).catch(() => {})
+      void log("warn", "Automatic retrieval failed or timed out. Continuing without references. Check rust-rag context.")
       return ""
     }
   }
@@ -303,7 +308,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
     const signal = context.abort
     signal.throwIfAborted()
     if (!configured(config)) {
-      throw new Error("No usable Rust RAG config. Check rust-rag --json config-path and RUST_RAG_CONFIG, then restart OpenCode.")
+      throw new Error("No usable Rust RAG config. Check RUST_RAG_BIN, rust-rag --json config-path and RUST_RAG_CONFIG, then restart OpenCode.")
     }
     if (!await approvedRevision(signal)) {
       throw new Error("Project trust could not be verified. Ask the user to review the files listed by rust-rag --json config-path and check rust-rag trust status in their terminal.")
@@ -370,7 +375,7 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
     return output
   }
 
-  return {
+  const hooks: Hooks = {
     config: async ({ provider }) => {
       for (const [id, settings] of Object.entries(provider ?? {})) {
         for (const [name, model] of Object.entries(settings.models ?? {})) {
@@ -489,6 +494,11 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
       }),
     },
   }
+  const names = Object.keys(hooks.tool ?? {}).join(", ")
+  void log("info", `Rust RAG loaded. Tools: ${names}.`)
+  return hooks
 }
 
+// A single callable export works with both OpenCode's original plugin loader
+// and its current server loader. Additional exports can register twice.
 export default RustRag

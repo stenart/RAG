@@ -144,7 +144,7 @@ test("empty, failed, malformed, and timed-out retrieval leave generation intact"
   for (const prompt of ["empty", "bad", "invalid", "slow"]) {
     assert.deepEqual(await run([user(prompt)]), [user(prompt)])
   }
-  assert.equal(logs.length, 3)
+  assert.equal(logs.length, 4) // One startup event plus three warnings.
   assert.ok(!JSON.stringify(logs).includes("sensitive info"))
 })
 

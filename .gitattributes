@@ -2,3 +2,4 @@
 *.docx binary
 *.xlsx binary
 *.wasm binary
+opencode/rust-rag.js text eol=lf linguist-generated=true
