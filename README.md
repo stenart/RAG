@@ -80,6 +80,16 @@ Changing roots or filters reconciles membership and preserves compatible documen
 
 **Keep the private work directory next to the index on a protected local disk.** Its name starts with `.rust-rag-work-`. Unfinished work includes unencrypted text and vectors. Completed checkpoints are removed after publication. Allow extra disk space for work in progress. Distribute only an authorized snapshot.
 
+### Writer locks and renamed databases
+
+Only one refresh can write to a database at a time. If a refresh is already running, wait for it to finish or stop the active watcher with Ctrl+C before retrying. An idle watcher allows manual indexing. The operating system releases the lock when the process exits. **Leave `writer.lock` in place.** Its presence alone does not mean another process holds the lock.
+
+On Windows, older builds opened the writer lock for append only, which could fail even with no other writer. Update the CLI and restart any watcher. If the error persists, check the reported OS error, write access to the database directory and whether the filesystem supports file locking. Keep the live index on a local disk.
+
+Before renaming a live database, close all readers and writers. If SQLite files such as `-wal`, `-shm` or `-journal` remain, preserve them with the database and back up the complete set before proceeding. A WAL can contain committed changes. Avoid moving the main file alone.
+
+After a clean rename, update `paths.database` relative to the TOML file that defines it. Check `rust-rag --json config-path` and any `RUST_RAG_DB` override. Review and regrant project trust if needed. Run `rust-rag status` to confirm the new path and counts, then `rust-rag index`. A new path has its own lock and checkpoint directory. The committed index is reusable, but `--resume` only sees unfinished work under the original path.
+
 ### Scheduled updates and sharing
 
 Run `rust-rag watch` under the publishing user's account. By default it scans local roots every minute and checks each remote instance every 15 minutes. Set `[watch]` intervals or a plugin's `interval_seconds` to change those times. The watcher resumes its own checkpoints, backs off after failures, and never grants permissions. Manual runs share its writer lock and use a separate checkpoint. See [running at login on Windows, Linux and macOS](docs/watch.md).

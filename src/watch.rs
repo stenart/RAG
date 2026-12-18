@@ -152,13 +152,17 @@ impl SourceStatus {
         // poll interval and any longer server delay remain lower bounds.
         let delay = backoff.min(limit).max(interval).max(retry.unwrap_or(0));
         self.next_refresh = now.saturating_add(delay);
-        self.error = Some(if let Some(e) = http {
-            format!("model request failed (HTTP {})", e.status.as_u16())
-        } else if retry.is_some() {
-            "server requested a later retry".into()
-        } else {
-            "refresh failed, check grants and run rust-rag doctor".into()
-        });
+        self.error = Some(
+            if let Some(lock) = error.downcast_ref::<checkpoint::WriterLockError>() {
+                lock.to_string()
+            } else if let Some(e) = http {
+                format!("model request failed (HTTP {})", e.status.as_u16())
+            } else if retry.is_some() {
+                "server requested a later retry".into()
+            } else {
+                "refresh failed, check grants and run rust-rag doctor".into()
+            },
+        );
     }
 }
 

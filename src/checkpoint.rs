@@ -78,6 +78,22 @@ pub(crate) struct Lock {
     pub dir: PathBuf,
 }
 
+/// Path-free so the same diagnosis can go to progress and watch observers.
+#[derive(Debug)]
+pub(crate) enum WriterLockError {
+    Busy,
+    Unavailable,
+}
+
+impl std::fmt::Display for WriterLockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "index refresh already running for this database. Wait for the active index or watch refresh to finish and retry",
+            Self::Unavailable => "cannot acquire the index writer lock. Check write permissions and file locking support in the database directory",
+        })
+    }
+}
+
 impl Lock {
     pub fn acquire(cfg: &Config) -> Result<Self> {
         let db = &cfg.paths.database;
@@ -108,12 +124,25 @@ impl Lock {
         }
         let path = dir.join("writer.lock");
         ensure!(!path.is_symlink(), "unsafe index lock");
+        // Windows cannot lock an append-only handle. Opening an existing
+        // lock file must neither truncate it nor replace its identity.
         let file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
-            .open(path)?;
-        file.try_lock()
-            .context("index refresh already running or lock unavailable")?;
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("cannot open {}", path.display()))
+            .context(WriterLockError::Unavailable)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(WriterLockError::Busy),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e)
+                    .with_context(|| format!("cannot lock {}", path.display()))
+                    .context(WriterLockError::Unavailable);
+            }
+        }
         Ok(Self { _guard: file, dir })
     }
 }
@@ -562,4 +591,44 @@ pub(crate) struct Writer<'a> {
     pub remote: Option<Remote>,
     pub dimension: Option<usize>,
     pub batch: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn writer_lock_has_read_access_and_preserves_existing_contents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config::default();
+        cfg.paths.database = root.path().join("knowledge.sqlite3");
+        let lock_path = Lock::acquire(&cfg)?.dir.join("writer.lock");
+        fs::write(&lock_path, b"existing")?;
+
+        // Append-only descriptors cannot be locked on Windows. Reading the
+        // same handle catches a regression even on hosts where flock succeeds.
+        let lock = Lock::acquire(&cfg)?;
+        let mut contents = String::new();
+        (&lock._guard).read_to_string(&mut contents)?;
+        assert_eq!(contents, "existing");
+        Ok(())
+    }
+
+    #[test]
+    fn inaccessible_lock_reports_io_failure_without_claiming_another_writer() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut cfg = Config::default();
+        cfg.paths.database = root.path().join("knowledge.sqlite3");
+        let file = Lock::acquire(&cfg)?.dir.join("writer.lock");
+        fs::remove_file(&file)?;
+        fs::create_dir(&file)?;
+        let error = Lock::acquire(&cfg).err().context("unexpected writer")?;
+        assert!(error.is::<std::io::Error>());
+        let safe = crate::diagnostics::index_error(&error);
+        assert!(safe.contains("permissions"));
+        assert!(!safe.contains("already running"));
+        assert!(!safe.contains("writer.lock"));
+        Ok(())
+    }
 }

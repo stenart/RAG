@@ -29,6 +29,58 @@ fn ok(out: Output) -> Result<Value> {
 }
 
 #[test]
+fn renamed_relative_database_uses_its_own_lock_and_keeps_indexed_work() -> Result<()> {
+    let d = tempdir()?;
+    let dir = d.path();
+    let config = dir.join("rag.toml");
+    let index = || ok(cli(dir).arg("index").output()?);
+    fs::write(&config, "[paths]\ndatabase='data/previous.sqlite3'")?;
+    fs::write(dir.join("notes.md"), "existing content")?;
+    assert_eq!(index()?["updated"], 1);
+    let data = dir.join("data");
+    let writer = || -> Result<Vec<_>> {
+        Ok(fs::read_dir(&data)?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|entry| entry.path().join("writer.lock"))
+            .filter(|file| file.is_file())
+            .collect::<Vec<_>>())
+    };
+    let old = writer()?.pop().context("missing original lock")?;
+    fs::rename(data.join("previous.sqlite3"), data.join("renamed.sqlite3"))?;
+    fs::write(&config, "[paths]\ndatabase='data/renamed.sqlite3'")?;
+    let hold = |path: &Path| -> Result<fs::File> {
+        let f = fs::File::options().read(true).write(true).open(path)?;
+        f.try_lock()?;
+        Ok(f)
+    };
+    let _old_guard = hold(&old)?;
+    let report = index()?;
+    assert_eq!(report["unchanged"], 1);
+    assert_eq!(report["updated"], 0);
+    let new = writer()?
+        .into_iter()
+        .find(|p| p != &old)
+        .context("missing new lock")?;
+    let guard = hold(&new)?;
+    let busy = cli(dir).args(["index", "--progress", "json"]).output()?;
+    assert!(!busy.status.success());
+    let event: Value = serde_json::from_slice(&busy.stderr)?;
+    assert!(
+        event["message"]
+            .as_str()
+            .unwrap()
+            .contains("already running"),
+        "{event}"
+    );
+    assert_eq!(event["checkpoint_saved"], false);
+    assert!(!event.to_string().contains("renamed.sqlite3"));
+    drop(guard);
+    assert_eq!(index()?["unchanged"], 1);
+    Ok(())
+}
+
+#[test]
 fn reconcile_checkpoint_with_live_membership_and_content() -> Result<()> {
     let d = tempdir()?;
     let dir = d.path();

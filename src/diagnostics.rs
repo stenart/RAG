@@ -326,6 +326,9 @@ fn provider_error(error: &anyhow::Error) -> Option<String> {
 /// A safe error for index observers. The original cause chain may contain
 /// private document paths, response data or endpoint URLs.
 pub fn index_error(error: &anyhow::Error) -> String {
+    if let Some(lock) = error.downcast_ref::<crate::checkpoint::WriterLockError>() {
+        return lock.to_string();
+    }
     if let Some(message) = provider_error(error) {
         return message;
     }
