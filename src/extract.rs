@@ -138,8 +138,9 @@ fn docx(bytes: &[u8]) -> Result<Vec<Section>> {
         "document body".to_owned(),
     )];
     for name in archive.file_names() {
-        if let Some((root, location)) = word_part(name) {
-            parts.push((name.to_owned(), root, location));
+        let name = name.context("invalid DOCX entry name")?;
+        if let Some((root, location)) = word_part(&name) {
+            parts.push((name.into_owned(), root, location));
         }
     }
     parts[1..].sort_unstable();
@@ -177,19 +178,19 @@ fn word_text(part: impl Read, root: &str, size: u64, limit: usize) -> Result<Str
     loop {
         match xml.read_event_into(&mut buf)? {
             Event::Start(tag) => match tag.local_name().as_ref() {
-                b"t" => in_text = true,
+                "t" => in_text = true,
                 // A Word drawing can carry both modern and fallback representations.
                 // Keep the modern content and omit obsolete revisions.
-                b"Fallback" | b"del" | b"moveFrom" => {
+                "Fallback" | "del" | "moveFrom" => {
                     xml.read_to_end_into(tag.name(), &mut Vec::new())?;
                 }
-                b"noBreakHyphen" => text.push('\u{2011}'),
-                b"tab" | b"ptab" => text.push('\t'),
-                b"br" | b"cr" => text.push('\n'),
+                "noBreakHyphen" => text.push('\u{2011}'),
+                "tab" | "ptab" => text.push('\t'),
+                "br" | "cr" => text.push('\n'),
                 _ => {}
             },
             Event::Text(t) if in_text => {
-                let value = t.xml_content()?;
+                let value = t.xml10_content();
                 ensure!(
                     value.len() <= limit - text.len(),
                     "DOCX text exceeds 64 MiB"
@@ -197,36 +198,35 @@ fn word_text(part: impl Read, root: &str, size: u64, limit: usize) -> Result<Str
                 text.push_str(&value);
             }
             Event::CData(t) if in_text => {
-                let value = t.decode()?;
+                let value = &*t;
                 ensure!(
                     value.len() <= limit - text.len(),
                     "DOCX text exceeds 64 MiB"
                 );
-                text.push_str(&value);
+                text.push_str(value);
             }
             Event::GeneralRef(reference) if in_text => {
                 if let Some(ch) = reference.resolve_char_ref()? {
                     text.push(ch);
                 } else {
                     text.push_str(
-                        resolve_predefined_entity(&reference.decode()?)
-                            .context("unknown XML entity")?,
+                        resolve_predefined_entity(&reference).context("unknown XML entity")?,
                     );
                 }
             }
             Event::End(tag) => match tag.local_name().as_ref() {
-                b"t" => in_text = false,
-                b"p" => text.push('\n'),
+                "t" => in_text = false,
+                "p" => text.push('\n'),
                 // Keep cells from the same table row on one line.
-                b"tc" if text.ends_with('\n') => {
+                "tc" if text.ends_with('\n') => {
                     text.pop();
                     text.push('\t');
                 }
-                b"tr" if text.ends_with('\t') => {
+                "tr" if text.ends_with('\t') => {
                     text.pop();
                     text.push('\n');
                 }
-                name if name == root.as_bytes() => complete = true,
+                name if name == root => complete = true,
                 _ => {}
             },
             Event::DocType(_) => bail!("unexpected DTD in Word document"),
@@ -248,7 +248,8 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>> {
     let mut budget = MAX_XML;
     for i in 0..archive.len() {
         let entry = archive.by_index_raw(i)?;
-        if entry.name().ends_with(".xml") || entry.name().ends_with(".rels") {
+        let name = entry.name().context("invalid XLSX entry name")?;
+        if name.ends_with(".xml") || name.ends_with(".rels") {
             budget = budget
                 .checked_sub(entry.size())
                 .context("XLSX XML exceeds 128 MiB")?;
@@ -449,12 +450,21 @@ mod tests {
 
         let book = package(&[
             (
+                "_rels/.rels",
+                r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Id="root" Target="xl/workbook.xml"
+                Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"/>
+                </Relationships>"#,
+            ),
+            (
                 "xl/workbook.xml",
                 r#"<workbook xmlns:r="urn:rel"><sheets><sheet name="Empty" r:id="r1"/></sheets></workbook>"#,
             ),
             (
                 "xl/_rels/workbook.xml.rels",
-                r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+                r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"
+                Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"/>
+                </Relationships>"#,
             ),
             (
                 "xl/worksheets/sheet1.xml",

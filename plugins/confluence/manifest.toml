@@ -2,7 +2,7 @@ id = "confluence"
 version = "1.0.0"
 interface = "rust-rag:source@1.0.0"
 component = "confluence.wasm"
-component_sha256 = "97d56e679eb8de78e17ee6438bd7138c5b553f3b1b37ade04786819055147761"
+component_sha256 = "16b2258be07bd81d4c6300f6324fadde6a0893160e610c4a4c8a2bfb0443ae50"
 
 [credentials.pat]
 required = true

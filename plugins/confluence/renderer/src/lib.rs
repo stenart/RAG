@@ -2,7 +2,7 @@
 use html_escape::NAMED_ENTITIES;
 use quick_xml::{
     Reader,
-    escape::resolve_xml_entity,
+    escape::{resolve_xml_entity, unescape_with},
     events::{BytesStart, Event},
 };
 
@@ -49,8 +49,9 @@ fn attribute(tag: &BytesStart<'_>, keys: &[&[u8]]) -> Result<Option<String>, &'s
         }
         let attr = attr.map_err(|_| INVALID)?;
         if keys.contains(&attr.key.local_name().as_ref()) {
-            return attr
-                .decode_and_unescape_value_with(tag.decoder(), resolve_entity)
+            // HTML entity replacements are literal. Decode them exactly once.
+            let value = tag.decoder().decode(&attr.value).map_err(|_| INVALID)?;
+            return unescape_with(&value, resolve_entity)
                 .map(|s| Some(s.into_owned()))
                 .map_err(|_| INVALID);
         }
@@ -258,8 +259,8 @@ pub fn render(storage: &str) -> Result<String, String> {
             Event::Eof if page.stack.is_empty() => return Ok(page.text),
             Event::Eof => return Err(INVALID.into()),
             _ if page.hidden() => continue,
-            Event::Text(s) => page.write(&s.xml_content().map_err(|_| INVALID)?),
-            Event::CData(s) => page.write(&s.xml_content().map_err(|_| INVALID)?),
+            Event::Text(s) => page.write(&s.xml11_content().map_err(|_| INVALID)?),
+            Event::CData(s) => page.write(&s.xml11_content().map_err(|_| INVALID)?),
             Event::GeneralRef(entity) => {
                 if let Some(ch) = entity.resolve_char_ref().map_err(|_| INVALID)? {
                     page.write(ch.encode_utf8(&mut [0; 4]));
@@ -298,6 +299,10 @@ mod tests {
         let input = r#"<p>&NotEqualTilde; &amp;mdash;
             <ac:link><ri:page ri:content-title="R&amp;D&nbsp;&mdash; &#169;"/></ac:link></p>"#;
         assert_eq!(render(input).unwrap(), "\u{2242}\u{338} &mdash; R&D — ©");
+        assert_eq!(
+            render(r#"<img alt="A&amp;mdash;B"/>"#).unwrap(),
+            "A&mdash;B"
+        );
         assert_eq!(render(r#"<img alt="&secret;"/>"#).unwrap_err(), INVALID);
     }
 
