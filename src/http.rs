@@ -44,6 +44,25 @@ pub(crate) struct Endpoint {
     key: Option<Zeroizing<String>>,
 }
 
+pub(crate) fn client(settings: &Config, direct: bool) -> Result<Client> {
+    // Native trust roots and normal certificate + hostname verification
+    // apply to both the server and TLS connections to an HTTPS proxy.
+    let builder = Client::builder()
+        .tls_built_in_native_certs(true)
+        .timeout(Duration::from_secs(settings.timeout_seconds))
+        .redirect(Policy::none());
+    let client = match settings.network.proxy.as_str() {
+        // HTTP loopback is the only plaintext exception for a stored key.
+        // Never disclose that key to an intermediary.
+        _ if direct => builder.no_proxy(),
+        "system" => builder,
+        "direct" => builder.no_proxy(),
+        proxy => builder.proxy(Proxy::all(proxy)?.no_proxy(NoProxy::from_env())),
+    }
+    .build()?;
+    Ok(client)
+}
+
 impl Endpoint {
     pub fn new(settings: &Config, cfg: &Model, section: &str) -> Result<Self> {
         ensure!(
@@ -52,21 +71,10 @@ impl Endpoint {
         );
         let url = cfg.endpoint_url(section)?;
         let key = credentials::resolve(cfg, section, &url)?;
-        // Native trust roots and normal certificate + hostname verification
-        // apply to both the server and TLS connections to an HTTPS proxy.
-        let builder = Client::builder()
-            .tls_built_in_native_certs(true)
-            .timeout(Duration::from_secs(settings.timeout_seconds))
-            .redirect(Policy::none());
-        let client = match settings.network.proxy.as_str() {
-            // HTTP loopback is the only plaintext exception for a stored key.
-            // Never disclose that key to an intermediary.
-            _ if cfg.api_key_keyring.is_some() && url.scheme() == "http" => builder.no_proxy(),
-            "system" => builder,
-            "direct" => builder.no_proxy(),
-            proxy => builder.proxy(Proxy::all(proxy)?.no_proxy(NoProxy::from_env())),
-        }
-        .build()?;
+        let client = client(
+            settings,
+            cfg.api_key_keyring.is_some() && url.scheme() == "http",
+        )?;
         Ok(Self {
             client,
             model: cfg.model.clone(),

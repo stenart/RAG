@@ -24,9 +24,12 @@ const EXTENSIONS: &str = "
 pub struct Plan {
     pub files: Vec<PathBuf>,
     pub oversized: Vec<PathBuf>,
+    /// Discover remote pages only on a real refresh, never during a dry run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confluence_spaces: Option<usize>,
 }
 
-fn supported(cfg: &Config, path: &Path) -> bool {
+pub(crate) fn supported(cfg: &Config, path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -67,6 +70,7 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
         .chain(cfg.embeddings.tokenizer.iter())
         .chain(cfg.chat.tokenizer.iter())
         .chain(cfg.reranker.endpoint.tokenizer.iter())
+        .chain(cfg.confluence.component.iter())
     {
         if let Ok(p) = path.canonicalize() {
             reserved.push(p);
@@ -89,6 +93,11 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
         let base = root.clone();
         let patterns = excludes.clone();
         let walker = WalkBuilder::new(&root)
+            // Control .ignore, .gitignore, .git/info/exclude and ancestor rules
+            // together. Disabling standard filters also turns hidden entries
+            // back on, so always restore the separate hidden-file safeguard.
+            .standard_filters(cfg.files.respect_ignore_files)
+            .hidden(true)
             .require_git(false)
             .git_global(false)
             .follow_links(false)
@@ -140,6 +149,10 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
     Ok(Plan {
         files: files.into_iter().collect(),
         oversized: oversized.into_iter().collect(),
+        confluence_spaces: cfg
+            .confluence
+            .enabled
+            .then_some(cfg.confluence.spaces.len()),
     })
 }
 

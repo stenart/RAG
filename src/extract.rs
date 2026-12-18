@@ -44,25 +44,62 @@ pub fn read_bytes(path: &Path, bytes: &[u8]) -> Result<Vec<Section>> {
     .map_err(|_| anyhow!("document parser failed on invalid or unsupported input"))?
 }
 
+// Do not accept blank cells, layout markers or a BOM as a searchable document.
+fn visible(text: &str) -> bool {
+    text.chars().any(|c| {
+        !c.is_whitespace() && !c.is_control() && !matches!(c, '\u{feff}' | '\u{200b}' | '\u{00ad}')
+    })
+}
+
+// A single PDF page can expand past the whole document budget. Stop writing
+// at the limit instead of allocating the entire page before checking it.
+struct PageText {
+    text: String,
+    remaining: usize,
+    overflow: bool,
+}
+
+impl Write for PageText {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        if value.len() > self.remaining {
+            self.overflow = true;
+            return Err(std::fmt::Error);
+        }
+        self.remaining -= value.len();
+        self.text.push_str(value);
+        Ok(())
+    }
+}
+
+impl<'a> pdf_extract::ConvertToFmt for &'a mut PageText {
+    type Writer = &'a mut PageText;
+    fn convert(self) -> Self::Writer {
+        self
+    }
+}
+
 fn pdf(bytes: &[u8]) -> Result<Vec<Section>> {
     let mut doc = pdf_extract::Document::load_mem(bytes)?;
     if doc.is_encrypted() {
         doc.decrypt("").context("password-protected PDF")?;
     }
     let mut sections = Vec::new();
-    let mut total = 0;
+    let mut page = PageText {
+        text: String::new(),
+        remaining: MAX_TEXT,
+        overflow: false,
+    };
     // extract_text_by_pages silently truncates at the first page error.
     for number in doc.get_pages().into_keys() {
-        let mut text = String::new();
-        let mut out = pdf_extract::PlainTextOutput::new(&mut text);
-        pdf_extract::output_doc_page(&doc, &mut out, number)
-            .with_context(|| format!("failed to read page {number}"))?;
-        total += text.len();
-        ensure!(total <= MAX_TEXT, "PDF text exceeds 64 MiB");
-        if !text.trim().is_empty() {
+        page.text.clear();
+        let mut out = pdf_extract::PlainTextOutput::new(&mut page);
+        let result = pdf_extract::output_doc_page(&doc, &mut out, number);
+        ensure!(!page.overflow, "PDF text exceeds 64 MiB");
+        result.with_context(|| format!("failed to read page {number}"))?;
+        if visible(&page.text) {
             sections.push(Section {
                 location: format!("page {number}"),
-                text,
+                text: std::mem::take(&mut page.text),
             });
         }
     }
@@ -73,13 +110,65 @@ fn pdf(bytes: &[u8]) -> Result<Vec<Section>> {
     Ok(sections)
 }
 
+// Only Word content parts are eligible. Never follow hyperlinks, open
+// embedded files, or pull in comments, settings, styles or custom XML.
+fn word_part(name: &str) -> Option<(&'static str, String)> {
+    let stem = name.strip_prefix("word/")?.strip_suffix(".xml")?;
+    match stem {
+        "footnotes" => return Some(("footnotes", stem.into())),
+        "endnotes" => return Some(("endnotes", stem.into())),
+        _ => {}
+    }
+    for (prefix, root) in [("header", "hdr"), ("footer", "ftr")] {
+        if let Some(number) = stem.strip_prefix(prefix)
+            && number.len() <= 10
+            && number.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Some((root, format!("{prefix} {number}").trim_end().to_owned()));
+        }
+    }
+    None
+}
+
 fn docx(bytes: &[u8]) -> Result<Vec<Section>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes))?;
-    let body = archive
-        .by_name("word/document.xml")
-        .context("missing word/document.xml")?;
-    ensure!(body.size() <= MAX_XML, "DOCX body exceeds 128 MiB");
-    let mut xml = Reader::from_reader(BufReader::new(body.take(MAX_XML + 1)));
+    let mut parts = vec![(
+        "word/document.xml".to_owned(),
+        "document",
+        "document body".to_owned(),
+    )];
+    for name in archive.file_names() {
+        if let Some((root, location)) = word_part(name) {
+            parts.push((name.to_owned(), root, location));
+        }
+    }
+    parts[1..].sort_unstable();
+    let mut sections = Vec::new();
+    let (mut xml_left, mut text_left) = (MAX_XML, MAX_TEXT);
+    for (name, root, location) in parts {
+        let part = archive
+            .by_name(&name)
+            .with_context(|| format!("missing {name}"))?;
+        xml_left = xml_left
+            .checked_sub(part.size())
+            .context("DOCX XML exceeds 128 MiB")?;
+        let size = part.size();
+        let text = word_text(part.take(size + 1), root, size, text_left)
+            .with_context(|| format!("cannot read DOCX {location}"))?;
+        text_left -= text.len();
+        if visible(&text) {
+            sections.push(Section { location, text });
+        }
+    }
+    ensure!(
+        !sections.is_empty(),
+        "DOCX has no extractable text. Check the document or run OCR on image-only pages."
+    );
+    Ok(sections)
+}
+
+fn word_text(part: impl Read, root: &str, size: u64, limit: usize) -> Result<String> {
+    let mut xml = Reader::from_reader(BufReader::new(part));
     xml.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
     let mut text = String::new();
@@ -89,12 +178,32 @@ fn docx(bytes: &[u8]) -> Result<Vec<Section>> {
         match xml.read_event_into(&mut buf)? {
             Event::Start(tag) => match tag.local_name().as_ref() {
                 b"t" => in_text = true,
-                b"tab" => text.push('\t'),
+                // A Word drawing can carry both modern and fallback representations.
+                // Keep the modern content and omit obsolete revisions.
+                b"Fallback" | b"del" | b"moveFrom" => {
+                    xml.read_to_end_into(tag.name(), &mut Vec::new())?;
+                }
+                b"noBreakHyphen" => text.push('\u{2011}'),
+                b"tab" | b"ptab" => text.push('\t'),
                 b"br" | b"cr" => text.push('\n'),
                 _ => {}
             },
-            Event::Text(t) if in_text => text.push_str(&t.xml_content()?),
-            Event::CData(t) if in_text => text.push_str(&t.decode()?),
+            Event::Text(t) if in_text => {
+                let value = t.xml_content()?;
+                ensure!(
+                    value.len() <= limit - text.len(),
+                    "DOCX text exceeds 64 MiB"
+                );
+                text.push_str(&value);
+            }
+            Event::CData(t) if in_text => {
+                let value = t.decode()?;
+                ensure!(
+                    value.len() <= limit - text.len(),
+                    "DOCX text exceeds 64 MiB"
+                );
+                text.push_str(&value);
+            }
             Event::GeneralRef(reference) if in_text => {
                 if let Some(ch) = reference.resolve_char_ref()? {
                     text.push(ch);
@@ -117,24 +226,21 @@ fn docx(bytes: &[u8]) -> Result<Vec<Section>> {
                     text.pop();
                     text.push('\n');
                 }
-                b"document" => complete = true,
+                name if name == root.as_bytes() => complete = true,
                 _ => {}
             },
             Event::DocType(_) => bail!("unexpected DTD in Word document"),
             Event::Eof => break,
             _ => {}
         }
-        ensure!(text.len() <= MAX_TEXT, "DOCX text exceeds 64 MiB");
+        ensure!(text.len() <= limit, "DOCX text exceeds 64 MiB");
         buf.clear();
     }
     ensure!(
-        complete && xml.buffer_position() <= MAX_XML,
-        "incomplete or oversized DOCX body"
+        complete && xml.buffer_position() <= size,
+        "incomplete or oversized DOCX part"
     );
-    Ok(vec![Section {
-        location: "document body".into(),
-        text,
-    }])
+    Ok(text)
 }
 
 fn xlsx(bytes: &[u8]) -> Result<Vec<Section>> {
@@ -163,7 +269,7 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>> {
         let mut last_row = None;
         while let Some(cell) = cells.next_cell()? {
             let value = cell.get_value();
-            if value.is_empty() {
+            if value.is_empty() || value.get_string().is_some_and(|s| !visible(s)) {
                 continue;
             }
             let (row, column) = cell.get_position();
@@ -172,6 +278,12 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>> {
             }
             push_column(&mut text, column);
             write!(text, "{}=", row + 1)?;
+            if let Some(s) = value.get_string() {
+                ensure!(
+                    total + text.len() + s.len() <= MAX_TEXT,
+                    "XLSX text exceeds 64 MiB"
+                );
+            }
             push_cell(&mut text, value)?;
             ensure!(total + text.len() <= MAX_TEXT, "XLSX text exceeds 64 MiB");
             last_row = Some(row);
@@ -184,6 +296,10 @@ fn xlsx(bytes: &[u8]) -> Result<Vec<Section>> {
             });
         }
     }
+    ensure!(
+        !sections.is_empty(),
+        "XLSX has no extractable cell values. Check the worksheets or recalculate and save the workbook to cache formula results."
+    );
     Ok(sections)
 }
 
@@ -262,6 +378,114 @@ mod tests {
         );
         assert_eq!(sections[1].location, "sheet Q2");
         assert_eq!(sections[1].text, "B7=Berne\tC7=2025-04-15\tD7=09:30:00.000");
+    }
+
+    fn package(parts: &[(&str, &str)]) -> Result<Vec<u8>> {
+        use std::io::Write as _;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, xml) in parts {
+            archive.start_file(*path, zip::write::SimpleFileOptions::default())?;
+            archive.write_all(xml.as_bytes())?;
+        }
+        Ok(archive.finish()?.into_inner())
+    }
+
+    #[test]
+    fn word_content_parts_are_bounded_and_keep_separate_locations() -> Result<()> {
+        let doc = package(&[
+            (
+                "word/document.xml",
+                r#"<w:document xmlns:w="urn:word" xmlns:mc="urn:mc"><w:body>
+                <w:p><w:r><w:t>Current</w:t><w:noBreakHyphen/><w:t>plan</w:t></w:r>
+                <w:del><w:r><w:t>obsolete</w:t></w:r></w:del></w:p>
+                <mc:AlternateContent><mc:Choice><w:p><w:t>Shape</w:t></w:p></mc:Choice>
+                <mc:Fallback><w:t>duplicate</w:t></mc:Fallback></mc:AlternateContent>
+                </w:body></w:document>"#,
+            ),
+            ("word/header2.xml", "<hdr><p><t>Q2 &amp; Q3</t></p></hdr>"),
+            (
+                "word/footer1.xml",
+                "<ftr><p><t><![CDATA[Footer <1>]]></t></p></ftr>",
+            ),
+            (
+                "word/footnotes.xml",
+                "<footnotes><p><t>Note</t></p></footnotes>",
+            ),
+            (
+                "word/endnotes.xml",
+                "<endnotes><p><t>End</t></p></endnotes>",
+            ),
+            ("word/comments.xml", "<comments><t>private</t></comments>"),
+            ("word/header9.xml", "<hdr><p/></hdr>"),
+        ])?;
+        let sections = read_bytes(Path::new("office.DOCX"), &doc)?;
+        let items: Vec<_> = sections
+            .iter()
+            .map(|s| (s.location.as_str(), s.text.trim()))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("document body", "Current‑plan\nShape"),
+                ("endnotes", "End"),
+                ("footer 1", "Footer <1>"),
+                ("footnotes", "Note"),
+                ("header 2", "Q2 & Q3"),
+            ]
+        );
+        let data = b"<hdr><t>Header</t></hdr>";
+        assert!(word_text(&data[..], "hdr", data.len() as u64, 5).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn empty_document_and_uncached_workbook_explain_how_to_recover() -> Result<()> {
+        let doc = package(&[(
+            "word/document.xml",
+            "<document><body><p><t> &#x200B; </t></p></body></document>",
+        )])?;
+        let err = read_bytes(Path::new("blank.docx"), &doc).unwrap_err();
+        assert!(format!("{err:#}").contains("OCR"));
+
+        let book = package(&[
+            (
+                "xl/workbook.xml",
+                r#"<workbook xmlns:r="urn:rel"><sheets><sheet name="Empty" r:id="r1"/></sheets></workbook>"#,
+            ),
+            (
+                "xl/_rels/workbook.xml.rels",
+                r#"<Relationships><Relationship Id="r1" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            ),
+            (
+                "xl/worksheets/sheet1.xml",
+                r#"<worksheet><sheetData><row r="1">
+                <c r="A1" t="inlineStr"><is><t>     </t></is></c>
+                <c r="B1"><f>SUM(D1:D3)</f><v/></c></row></sheetData></worksheet>"#,
+            ),
+        ])?;
+        let err = read_bytes(Path::new("blank.XLSX"), &book).unwrap_err();
+        assert!(format!("{err:#}").contains("recalculate"), "{err:#}");
+        Ok(())
+    }
+
+    #[test]
+    fn blank_pdf_suggests_ocr_and_page_sink_enforces_limit() -> Result<()> {
+        let mut document =
+            pdf_extract::Document::load_mem(include_bytes!("../tests/fixtures/handbook.pdf"))?;
+        document.delete_pages(&[1, 3]);
+        let mut bytes = vec![];
+        document.save_to(&mut bytes)?;
+        let err = read_bytes(Path::new("blank.pdf"), &bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("OCR"), "{err:#}");
+        let mut page = PageText {
+            text: String::new(),
+            remaining: 3,
+            overflow: false,
+        };
+        page.write_str("abc")?;
+        assert!(page.write_str("d").is_err() && page.overflow);
+        assert_eq!(page.text, "abc");
+        Ok(())
     }
 
     #[test]

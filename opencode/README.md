@@ -134,6 +134,8 @@ Automatic context injection runs separately. Its guidance also asks OpenCode to 
 
 While `rag_index` runs, OpenCode's tool status shows the current stage, processed files, percentage, new chunks, ETA when available, and error or oversized counts. Hosts that lack live tool metadata still receive the final JSON report. The plugin reads [indexing progress](../README.md#indexing-progress-and-tracing) separately from the result. It limits status updates to known stages and numeric fields. For local filenames, failure details and request timings, run `rust-rag index --trace` in the project terminal.
 
+Both `rag_index` and `rust-rag index` refresh changed sources incrementally. For [Confluence Data Center 10](../README.md#confluence-data-center-10), point `RUST_RAG_BIN` at a CLI built with `--features confluence`. The CLI handles the personal access token when indexing. To keep the token out of the OpenCode environment, use the OS password store or refresh from a separate terminal. Automatic retrieval reads the local snapshot without contacting the wiki. OpenCode's provider can receive page text, titles and citation URLs. Access changes take effect in the local copy after a successful refresh.
+
 ## Environment overrides
 
 Set these variables before starting OpenCode.

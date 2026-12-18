@@ -351,6 +351,77 @@ pub fn doctor(mut cfg: Config, online: bool) -> Report {
     }
     let mut report = Report::new(online);
     report.add("config", Pass, "Configuration validated.");
+    if !cfg.paths.roots.is_empty() {
+        let excluded = ["pdf", "docx", "xlsx"]
+            .into_iter()
+            .filter(|ext| !crate::scan::supported(&cfg, Path::new(&format!("document.{ext}"))))
+            .collect::<Vec<_>>();
+        if excluded.is_empty() {
+            report.add(
+                "files.documents",
+                Pass,
+                format!(
+                    "PDF, DOCX and XLSX enabled. Maximum file size is {} bytes.",
+                    cfg.files.max_bytes
+                ),
+            );
+        } else {
+            report.add("files.documents", Warn, format!(
+                "files.extensions excludes {}. Remove the allowlist or add the desired formats.", excluded.join(", ")));
+        }
+        if cfg.files.respect_ignore_files {
+            report.add(
+                "files.ignore",
+                Pass,
+                "Directory scans honor .gitignore and .ignore, including ancestor rules.",
+            );
+        } else {
+            report.add(
+                "files.ignore",
+                Warn,
+                "Ignore files are disabled. Review index --dry-run before indexing.",
+            );
+        }
+    }
+    #[cfg(feature = "confluence")]
+    if cfg.confluence.enabled {
+        let auth = cfg.confluence.credentials();
+        if crate::confluence::component_bytes(&cfg).is_err() {
+            report.add(
+                "confluence.component",
+                Error,
+                "Check confluence.component and its configured SHA-256 digest.",
+            );
+        } else {
+            report.add(
+                "confluence.component",
+                Pass,
+                format!(
+                    "Wasmtime connector configured for {} spaces. Only index contacts Confluence.",
+                    cfg.confluence.spaces.len()
+                ),
+            );
+        }
+        if auth.api_key_keyring.is_some() {
+            report.add("confluence.credential", Pass, "OS password store configured. Run rust-rag credential check confluence to check access.");
+        } else if auth
+            .endpoint_url("confluence")
+            .and_then(|url| credentials::resolve(&auth, "confluence", &url))
+            .is_ok()
+        {
+            report.add(
+                "confluence.credential",
+                Pass,
+                "Personal access token available in the environment.",
+            );
+        } else {
+            report.add(
+                "confluence.credential",
+                Error,
+                "Check confluence.api_key_env and set the personal access token.",
+            );
+        }
+    }
     for (i, root) in cfg.paths.roots.iter().enumerate() {
         let name = format!("paths.roots[{i}]");
         if (root.is_dir() && fs::read_dir(root).is_ok())

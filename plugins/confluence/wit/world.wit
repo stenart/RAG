@@ -1,0 +1,40 @@
+package rust-rag:confluence@1.0.0;
+
+// Guests only transform values. The host owns the HTTP client, origin and PAT.
+interface renderer {
+    render: func(storage: string) -> result<string, string>;
+}
+
+interface connector {
+    record page-info {
+        id: string,
+        title: string,
+        version: u32,
+        space: string,
+    }
+    record listing {
+        pages: list<page-info>,
+        more: bool,
+    }
+    record article {
+        info: page-info,
+        text: string,
+    }
+    list-request: func(space: string, start: u32, limit: u32) -> string;
+    page-request: func(id: string) -> string;
+    parse-list: func(json: string, start: u32) -> result<listing, string>;
+    parse-page: func(json: string) -> result<article, string>;
+}
+
+world renderer-component {
+    export renderer;
+}
+
+world connector-component {
+    import renderer;
+    export connector;
+}
+
+world plugin {
+    export connector;
+}

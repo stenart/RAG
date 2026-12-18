@@ -1,4 +1,5 @@
 /target/
+/plugins/confluence/target/
 /rag.toml
 .rust-rag/
 node_modules/

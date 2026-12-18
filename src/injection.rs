@@ -39,6 +39,12 @@ struct Record {
 }
 
 fn citation(cfg: &Config, hit: &Hit, number: usize) -> String {
+    if hit.path.starts_with("https://") || hit.path.starts_with("http://") {
+        return format!(
+            "[{number}] {} · {} · lines {}-{}",
+            hit.path, hit.location, hit.start_line, hit.end_line
+        );
+    }
     let path = Path::new(&hit.path);
     let name = cfg
         .sources

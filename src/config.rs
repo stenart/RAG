@@ -17,6 +17,7 @@ pub struct Config {
     pub paths: Paths,
     pub network: Network,
     pub files: Files,
+    pub confluence: Confluence,
     pub chunking: Chunking,
     pub retrieval: Retrieval,
     pub ask: AskSettings,
@@ -85,6 +86,101 @@ pub struct Files {
     pub exclude: Vec<String>,
     pub extensions: Option<Vec<String>>,
     pub max_bytes: u64,
+    #[serde(skip_serializing)]
+    pub respect_ignore_files: bool,
+    #[serde(skip_serializing)]
+    pub fast_incremental: bool,
+}
+
+/// Optional on-premises Confluence Data Center source. Store only credential
+/// references in TOML. The plugin never receives the bearer token.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Confluence {
+    pub enabled: bool,
+    pub base_url: String,
+    pub spaces: Vec<String>,
+    pub api_key_env: Option<String>,
+    pub api_key_keyring: Option<String>,
+    pub component: Option<PathBuf>,
+    pub component_sha256: Option<String>,
+    pub page_size: u32,
+    pub max_pages: usize,
+}
+
+impl Default for Confluence {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            spaces: vec![],
+            api_key_env: None,
+            api_key_keyring: None,
+            component: None,
+            component_sha256: None,
+            page_size: 50,
+            max_pages: 10_000,
+        }
+    }
+}
+
+impl Confluence {
+    /// Reuse URL-scoped OS credentials and bearer-token validation.
+    pub fn credentials(&self) -> Model {
+        Model {
+            base_url: self.base_url.clone(),
+            api_key_env: self.api_key_env.clone(),
+            api_key_keyring: self.api_key_keyring.clone(),
+            ..Default::default()
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let auth = self.credentials();
+        auth.validate("confluence")?;
+        if !self.enabled {
+            return Ok(());
+        }
+        ensure!(
+            cfg!(feature = "confluence"),
+            "Confluence is enabled. Build rust-rag with --features confluence to use this source"
+        );
+        ensure!(
+            matches!((&self.component, &self.component_sha256), (None, None))
+                || (self.component.is_some()
+                    && self.component_sha256.as_ref().is_some_and(|s| {
+                        s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    })),
+            "a custom confluence.component requires a matching 64-digit confluence.component_sha256"
+        );
+        let url = auth.endpoint_url("confluence")?;
+        ensure!(
+            url.scheme() == "https" || crate::credentials::loopback(&url),
+            "confluence.base_url requires HTTPS except on loopback"
+        );
+        ensure!(
+            auth.api_key_env.is_some() || auth.api_key_keyring.is_some(),
+            "set confluence.api_key_env or confluence.api_key_keyring to supply a personal access token"
+        );
+        let mut keys = std::collections::BTreeSet::new();
+        ensure!(
+            !self.spaces.is_empty()
+                && self.spaces.iter().all(|key| !key.is_empty()
+                    && key.len() <= 255
+                    && !key.chars().any(|c| c.is_control() || c.is_whitespace())
+                    && keys.insert(key.to_lowercase())),
+            "confluence.spaces must contain distinct nonempty space keys"
+        );
+        ensure!(
+            (1..=200).contains(&self.page_size),
+            "confluence.page_size must be 1..=200"
+        );
+        ensure!(
+            (1..=1_000_000).contains(&self.max_pages),
+            "confluence.max_pages must be 1..=1000000"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -303,6 +399,7 @@ impl Default for Config {
             paths: Paths::default(),
             network: Network::default(),
             files: Files::default(),
+            confluence: Confluence::default(),
             chunking: Chunking::default(),
             retrieval: Retrieval::default(),
             ask: AskSettings::default(),
@@ -337,6 +434,8 @@ impl Default for Files {
             exclude: vec![],
             extensions: None,
             max_bytes: 16 * 1024 * 1024,
+            respect_ignore_files: true,
+            fast_incremental: true,
         }
     }
 }
@@ -366,11 +465,13 @@ fn overlay(base: &mut toml::Table, layer: &toml::Table) {
         if let (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) =
             (base.get_mut(name), value)
         {
-            if matches!(name.as_str(), "chat" | "embeddings" | "reranker")
-                && ((upper.contains_key("base_url")
-                    && upper.get("base_url") != lower.get("base_url"))
-                    || upper.contains_key("api_key_env")
-                    || upper.contains_key("api_key_keyring"))
+            if matches!(
+                name.as_str(),
+                "chat" | "embeddings" | "reranker" | "confluence"
+            ) && ((upper.contains_key("base_url")
+                && upper.get("base_url") != lower.get("base_url"))
+                || upper.contains_key("api_key_env")
+                || upper.contains_key("api_key_keyring"))
             {
                 // A credential belongs to one endpoint. A more specific layer
                 // can also replace the credential source without selecting both.
@@ -460,6 +561,7 @@ impl Config {
         resolve(&mut cfg.paths.database, "paths", "database")?;
         for (entry, section, key) in [
             (&mut cfg.cache.path, "cache", "path"),
+            (&mut cfg.confluence.component, "confluence", "component"),
             (&mut cfg.paths.tokenizer, "paths", "tokenizer"),
             (&mut cfg.injection.tokenizer, "injection", "tokenizer"),
             (&mut cfg.chat.tokenizer, "chat", "tokenizer"),
@@ -490,10 +592,11 @@ impl Config {
         self.adaptive.validate()?;
         self.deduplication.validate()?;
         self.cache.validate(&self.paths.database)?;
+        self.confluence.validate()?;
         crate::scan::exclusions(self)?;
         ensure!(
-            !self.paths.roots.is_empty(),
-            "paths.roots must include a file or directory"
+            !self.paths.roots.is_empty() || self.confluence.enabled,
+            "paths.roots must include a file or directory unless Confluence is enabled"
         );
         ensure!(
             self.files.max_bytes > 0 && self.files.max_bytes < u64::MAX,
@@ -596,7 +699,26 @@ impl Config {
             digest,
             model,
         ))?;
-        Ok(blake3::hash(&bytes).to_hex().to_string())
+        // The default scope remains byte-compatible with pre-connector indexes.
+        // A disabled or retargeted connector must never serve stale wiki pages.
+        let mut hash = blake3::Hasher::new();
+        hash.update(&bytes);
+        if !self.files.respect_ignore_files {
+            hash.update(b"no-ignore-files");
+        }
+        let wiki = &self.confluence;
+        if wiki.enabled {
+            hash.update(&serde_json::to_vec(&(
+                "confluence",
+                wiki.base_url.trim_end_matches('/'),
+                &wiki.spaces,
+                &wiki.api_key_env,
+                &wiki.api_key_keyring,
+                &wiki.component,
+                &wiki.component_sha256,
+            ))?);
+        }
+        Ok(hash.finalize().to_hex().to_string())
     }
 
     pub(crate) fn tokenizer_bytes(&self) -> Result<Option<Vec<u8>>> {

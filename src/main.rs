@@ -109,7 +109,11 @@ enum Operation {
         no_verify: bool,
     },
     /// Show database statistics and check index settings.
-    Status,
+    Status {
+        /// List indexed source paths and URLs with their chunk counts.
+        #[arg(long)]
+        files: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -156,6 +160,7 @@ enum ModelName {
     Embeddings,
     Reranker,
     Chat,
+    Confluence,
 }
 
 fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Result<()> {
@@ -163,10 +168,12 @@ fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Re
     let model = match command {
         Set { model, .. } | Check { model } | Delete { model } => model,
     };
+    let confluence = cfg.confluence.credentials();
     let (name, settings) = match model {
         ModelName::Embeddings => ("embeddings", &cfg.embeddings),
         ModelName::Reranker => ("reranker", &cfg.reranker.endpoint),
         ModelName::Chat => ("chat", &cfg.chat),
+        ModelName::Confluence => ("confluence", &confluence),
     };
     let entry = StoredKey::for_model(settings, name)?;
     let result = match command {
@@ -498,6 +505,11 @@ database = ".rust-rag/index.sqlite3"
                 plan.files.len(),
                 plan.oversized.len()
             );
+            if let Some(count) = plan.confluence_spaces {
+                println!(
+                    "Confluence spaces configured: {count}. Pages are fetched only during indexing."
+                );
+            }
         }
         Operation::Index {
             rebuild,
@@ -524,8 +536,8 @@ database = ".rust-rag/index.sqlite3"
                 report.chunks
             );
         }
-        Operation::Status => {
-            let status = rag.status()?;
+        Operation::Status { files } => {
+            let status = rag.status_with_files(files)?;
             if cli.json {
                 return print_json(&status);
             }
@@ -538,6 +550,17 @@ database = ".rust-rag/index.sqlite3"
             );
             if let Some(d) = status.dimension {
                 println!("{d}-dimensional embeddings");
+            }
+            if let Some(sources) = status.sources {
+                for source in sources {
+                    let name = source.path.replace(char::is_control, "?");
+                    let unit = if source.chunks == 1 {
+                        "chunk"
+                    } else {
+                        "chunks"
+                    };
+                    println!("{name} · {} {unit}", source.chunks);
+                }
             }
             if !status.indexed {
                 println!("No completed index. Run rust-rag index.");

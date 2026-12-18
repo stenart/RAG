@@ -1,4 +1,8 @@
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -8,6 +12,7 @@ use crate::{
     chunk::{Chunk, Chunker},
     config::Config,
     extract::read_bytes,
+    incremental::{self, Previous},
     model::Remote,
     progress::{IndexProgress, IndexStage, Progress},
     scan, store,
@@ -17,6 +22,8 @@ use crate::{
 pub struct IndexReport {
     pub updated: usize,
     pub unchanged: usize,
+    /// Local files that required no read, hash, extraction or model call.
+    pub metadata_reused: usize,
     pub removed: usize,
     pub chunks: usize,
     pub oversized: Vec<PathBuf>,
@@ -27,6 +34,22 @@ pub struct IndexReport {
 pub struct Skipped {
     pub path: PathBuf,
     pub error: String,
+}
+
+enum Input<'a> {
+    Local(&'a Path),
+    #[cfg(feature = "confluence")]
+    Page(&'a crate::confluence::Page),
+}
+
+impl Input<'_> {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Local(path) => path,
+            #[cfg(feature = "confluence")]
+            Self::Page(page) => Path::new(&page.path),
+        }
+    }
 }
 
 struct Writer<'a> {
@@ -127,6 +150,25 @@ fn run(
     })?;
     progress.total = plan.files.len();
     progress.oversized = plan.oversized.len();
+    let inputs = plan.files.iter().map(|path| Input::Local(path));
+    #[cfg(feature = "confluence")]
+    let mut wiki = cfg
+        .confluence
+        .enabled
+        .then(|| crate::confluence::Wiki::open(cfg))
+        .transpose()?;
+    #[cfg(feature = "confluence")]
+    let pages = if let Some(client) = &mut wiki {
+        tracing::info!("listing Confluence pages");
+        client.list(cfg, |count| {
+            progress.total = plan.files.len() + count;
+            progress.update(IndexStage::Scanning, None, None);
+        })?
+    } else {
+        Vec::new()
+    };
+    #[cfg(feature = "confluence")]
+    let inputs = inputs.chain(pages.iter().map(Input::Page));
     progress.update(IndexStage::Preparing, None, None);
     for path in &plan.oversized {
         progress.update(
@@ -149,9 +191,29 @@ fn run(
         dimension: meta.filter(|_| reuse).and_then(|m| m.dimension),
         batch_size: cfg.embedding_batch_size,
     };
+    // Added lazily inside the refresh transaction. An existing v1 database
+    // remains searchable while a first pass seeds its metadata cache.
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS file_stamps (
+        file_id INTEGER PRIMARY KEY REFERENCES files(id) ON DELETE CASCADE,
+        stamp TEXT NOT NULL
+    )",
+    )?;
     let mut old = tx
-        .prepare("SELECT path, digest FROM files")?
-        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .prepare(
+            "SELECT f.path, f.id, f.digest, s.stamp FROM files f
+                  LEFT JOIN file_stamps s ON s.file_id = f.id",
+        )?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Previous {
+                    id: r.get(1)?,
+                    digest: r.get(2)?,
+                    stamp: r.get(3)?,
+                },
+            ))
+        })?
         .collect::<rusqlite::Result<HashMap<_, _>>>()?;
     let mut report = IndexReport {
         oversized: plan.oversized,
@@ -164,41 +226,63 @@ fn run(
         "index transaction opened"
     );
     progress.start_files();
-    for path in plan.files {
+    for input in inputs {
         let _file = tracing::debug_span!("file", number = progress.completed + 1).entered();
         let started = Instant::now();
-        progress.update(IndexStage::Indexing, Some(&path), None);
-        tracing::debug!("reading file");
+        let path = input.path();
+        progress.update(IndexStage::Indexing, Some(path), None);
         let name = path.to_str().context("non-UTF-8 path")?;
-        let source = scan::read_limited(&path, cfg.files.max_bytes)
-            .with_context(|| format!("cannot read {name}"))?;
-        let digest = blake3::hash(&source).to_hex().to_string();
-        if reuse && old.get(name) == Some(&digest) {
+        let previous = old.get(name).filter(|_| reuse);
+        let changed = match input {
+            Input::Local(path) => {
+                let content = incremental::inspect(
+                    &tx,
+                    path,
+                    previous,
+                    cfg.files.max_bytes,
+                    cfg.files.fast_incremental,
+                    &mut report.metadata_reused,
+                )
+                .with_context(|| format!("cannot read {name}"))?;
+                if let Some(content) = content {
+                    tracing::debug!(bytes = content.bytes.len(), "extracting document");
+                    match read_bytes(path, &content.bytes) {
+                        Ok(sections) => Some((content.digest, content.stamp, sections)),
+                        Err(error) if skip_errors => {
+                            // Leave this path in 'old' so stale chunks cannot survive.
+                            let error = format!("{error:#}");
+                            tracing::warn!("skipping document after extraction error");
+                            progress.finish_file(path, Some(&error));
+                            report.skipped.push(Skipped {
+                                path: path.to_owned(),
+                                error,
+                            });
+                            continue;
+                        }
+                        Err(error) => {
+                            tracing::error!("document extraction failed");
+                            return Err(error).with_context(|| format!(
+                                "cannot extract {name} (use --skip-errors to omit unreadable documents)"));
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            #[cfg(feature = "confluence")]
+            Input::Page(page) if previous.is_some_and(|p| p.digest == page.digest) => None,
+            #[cfg(feature = "confluence")]
+            Input::Page(page) => {
+                // Partial syncs must roll back, even with --skip-errors.
+                let client = wiki.as_mut().context("missing Confluence connector")?;
+                Some((page.digest.clone(), None, client.fetch(page)?))
+            }
+        };
+        let Some((digest, stamp, sections)) = changed else {
             old.remove(name);
             report.unchanged += 1;
-            tracing::debug!("unchanged");
-            progress.finish_file(&path, None);
+            progress.finish_file(path, None);
             continue;
-        }
-        tracing::debug!(bytes = source.len(), "extracting document");
-        let sections = match read_bytes(&path, &source) {
-            Ok(sections) => sections,
-            Err(error) if skip_errors => {
-                // Leave this path in 'old' so stale chunks cannot survive.
-                let error = format!("{error:#}");
-                tracing::warn!("skipping document after extraction error");
-                progress.finish_file(&path, Some(&error));
-                report.skipped.push(Skipped { path, error });
-                continue;
-            }
-            Err(error) => {
-                tracing::error!("document extraction failed");
-                return Err(error).with_context(|| {
-                    format!(
-                        "cannot extract {name} (use --skip-errors to omit unreadable documents)"
-                    )
-                });
-            }
         };
         if old.remove(name).is_some() {
             tx.execute("DELETE FROM files WHERE path = ?1", [name])?;
@@ -208,6 +292,7 @@ fn run(
             [name, &digest],
         )?;
         let file_id = tx.last_insert_rowid();
+        incremental::save(&tx, file_id, stamp.as_deref())?;
         let section_count = sections.len();
         let before = progress.chunks;
         for (section_index, section) in sections.into_iter().enumerate() {
@@ -231,7 +316,7 @@ fn run(
                     // finish_file will report the final batch with the file
                     // included in the completed count.
                     if progress.fraction < 1.0 {
-                        progress.update(stage, Some(&path), None);
+                        progress.update(stage, Some(path), None);
                     }
                 })
                 .with_context(|| {
@@ -249,7 +334,7 @@ fn run(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "file staged"
         );
-        progress.finish_file(&path, None);
+        progress.finish_file(path, None);
     }
     progress.update(IndexStage::Committing, None, None);
     tracing::debug!(

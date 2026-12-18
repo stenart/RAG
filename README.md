@@ -34,16 +34,30 @@ rust-rag trust grant
 rust-rag doctor
 rust-rag index --dry-run
 rust-rag index
-rust-rag status
+rust-rag status --files
 rust-rag search -k 3 "retry_delay"
 ```
 
-The full starter uses local keyword search. A project that inherits user settings can use remote services. Review all listed files before granting trust. Run `index` after edits. It hashes files, skips unchanged inputs, and removes deleted or excluded files. Indexing uses one SQLite transaction. Errors roll back the refresh, so existing readers can continue using the last completed index. Requests already sent to a provider cannot be recalled.
+The full starter uses local keyword search. A project that inherits user settings can use remote services. Review all listed files before granting trust.
+
+### Incremental indexing
+
+Run **`rust-rag index` again** after changes. Each run scans the roots and removes deleted or excluded sources. With unchanged indexing settings, matching file sizes, timestamps and platform file metadata let Rust RAG skip reading, parsing and embedding unchanged files. When metadata changes it checks the content hash, so touching a file alone does not force re-embedding. There is no background watcher.
+
+The first refresh of an older index populates the metadata table and re-reads DOCX and XLSX files once for the improved extractors. For filesystems or sync tools that can preserve metadata across same-size edits, set `fast_incremental = false` under `[files]` to hash every file on each pass. Unchanged content still reuses its chunks. In `rust-rag --json index`, `metadata_reused` counts the subset of `unchanged` local files whose bytes were never read.
+
+The index refresh uses one SQLite transaction. A fatal error rolls back the refresh, so readers can continue using the last completed index with its original settings. Requests already sent to a provider cannot be recalled.
 
 * `index --dry-run` lists candidate paths and oversized files without parsing or sending content.
-* `index --skip-errors` omits malformed documents and removes any earlier indexed versions of those documents. Filesystem and model failures still abort the refresh.
+* `index --skip-errors` omits unreadable local documents and removes any earlier indexed versions of them. Filesystem, Confluence and model failures still abort the refresh.
 * `index --rebuild` processes the entire corpus. Use it if a provider replaces a model behind an unchanged model ID.
-* `status` checks the stored settings and counts. It does not rescan the source files.
+* `status` checks stored settings and counts without rescanning. **`status --files`** lists each indexed path or wiki URL with its chunk count. The JSON form adds `sources` with `path` and `chunks` for each entry.
+
+### Troubleshooting missing documents
+
+1. Run `rust-rag doctor` and `rust-rag index --dry-run`. If a file is absent, check the [roots, ignore rules and extension list](#paths-and-filters). A custom `files.extensions` replaces the defaults. Files larger than `files.max_bytes` (16 MiB by default) appear separately as oversized.
+2. If the file is eligible, run `rust-rag index --trace` and inspect extraction errors. A PDF needs a text layer. Run OCR on scans first. Save Excel workbooks with calculated formula results. Documents with no usable text or cell values produce an explicit error.
+3. Check `rust-rag status --files`, then use `rust-rag search` with a distinctive phrase. A file with indexed chunks may still fall below the ranking or automatic context thresholds for a particular question.
 
 ### Indexing progress and tracing
 
@@ -164,6 +178,8 @@ tokenizer = "../models/embedding/tokenizer.json"
 extensions = ["md", "rs", "ts", "pdf", "docx", "xlsx"]
 exclude = ["**/private/**", "**/secrets.*", "**/*.generated.ts"]
 max_bytes = 16777216
+respect_ignore_files = true
+fast_incremental = true
 
 [chunking]
 size = 384
@@ -172,9 +188,11 @@ overlap = 48
 
 Every root must exist. A root may name a file or a directory. Overlapping roots are deduplicated by canonical path. Globs match paths relative to **each root**, or the basename for an explicitly named file. Put `**/` before a pattern to match at any depth. Check the dry run carefully when adding nested roots.
 
-Directory walks respect `.gitignore` and `.ignore`. They skip hidden entries, nested symlinks, and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. All active TOML files, tokenizers, the index and the cache are excluded. The default file limit is 16 MiB. Oversized files are reported and omitted.
+Directory walks respect `.gitignore`, `.ignore` and Git exclude rules. Parent ignore files can apply even outside a Git repository. To include one ignored document, add its file path directly to `paths.roots`. To bypass ignore files across all roots, set `files.respect_ignore_files = false` and **review the dry run for private files** before indexing.
 
-Omit `files.extensions` to use the [built-in list](src/scan.rs), which includes Markdown, text, many programming languages and common configuration formats. A custom list replaces the defaults. Extensions are case-insensitive. Extra extensions are read as UTF-8 text.
+Directory walks still skip hidden entries, nested symlinks and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. Extension, exclusion and size filters still apply. The scanner excludes all active TOML files, tokenizers, the index, the cache and any external Confluence component.
+
+Omit `files.extensions` to use the [built-in list](src/scan.rs), which includes PDF, DOCX, XLSX, Markdown, text, many programming languages and common configuration formats. A custom list replaces the defaults. Extensions are case-insensitive. Extra extensions are read as UTF-8 text.
 
 | Setting | CLI override | Environment override |
 | --- | --- | --- |
@@ -190,6 +208,45 @@ CLI paths override environment paths, which override the TOML. CLI and environme
 Set `paths.tokenizer` to a complete Hugging Face Tokenizers `tokenizer.json`, including the model and vocabulary. Use the tokenizer associated with your embedding model. A vocabulary-only JSON, `tokenizer_config.json` or a tiktoken ranks file has a different format. The [demo tokenizer](examples/tokenizer.json) splits on whitespace for testing.
 
 Windows use tokenizer offsets into the original text. The loader disables padding, truncation and inserted special tokens. Chunk size targets the configured token count. Unicode boundaries, indentation and very sparse tokenizers can affect exact counts. Without a tokenizer, units are Unicode characters. Defaults are 1,200 units with 150 units of overlap. Set overlap below size. Keep enough room for the remote model's own special tokens.
+
+## Confluence Data Center 10
+
+The optional [Wasmtime plugin](plugins/confluence/README.md) indexes current pages from selected spaces on an on-premises server. The default build has no Wasmtime dependency. To install the CLI with the bundled plugin, run this from the repository root.
+
+```sh
+cargo install --locked --path . --features confluence --force
+```
+
+Add the following section to your configuration. Use the actual site URL including any context path, without `/rest/api`. Use space keys. Keep the existing local roots for a combined index, or set `roots = []` in the existing `[paths]` section for a wiki-only index.
+
+```toml
+[confluence]
+enabled = true
+base_url = "https://wiki.example.org/confluence"
+spaces = ["ENG", "OPS"]
+api_key_keyring = "company-wiki"
+page_size = 50
+max_pages = 10000
+```
+
+Create a Confluence personal access token (PAT) for an account with read access to the intended spaces. For the [OS password store](#os-password-store), review the active configuration, grant trust for an automatically discovered project, then enter the PAT at the prompt.
+
+```sh
+rust-rag config validate
+rust-rag trust grant
+rust-rag credential set confluence
+rust-rag credential check confluence
+rust-rag doctor
+rust-rag index --dry-run
+rust-rag index
+rust-rag status --files
+```
+
+For environment-based credentials, **replace** `api_key_keyring` with `api_key_env = "RUST_RAG_CONFLUENCE_PAT"` and supply that variable to the indexing process. Skip the two credential commands. Keep the PAT out of TOML and command arguments. Changing the base URL in a higher configuration layer clears inherited credential settings. The Rust host uses bearer authentication, system trust roots and the configured [proxy](#system-certificates-and-proxies). HTTPS is required except for direct loopback tests. Redirects fail, so configure the final site URL.
+
+Only a real `index` contacts Confluence. A dry run shows the number of configured spaces and local candidates. Each refresh lists page metadata and fetches bodies for new or changed pages. Page IDs, versions, titles, spaces and the component version determine reuse. A complete refresh removes pages no longer listed. `--rebuild` fetches all bodies. A failed request, inconsistent page version or exceeded page cap aborts the refresh even with `--skip-errors`. The plugin indexes storage-format page text, tables and code. It does not fetch attachments, comments, blog posts or dynamically generated macro content.
+
+**Treat the database as a private offline copy.** Search, `ask` and OpenCode read indexed pages without checking live permissions. Revoking a PAT or losing access does not erase the existing copy. Use a separate protected database per identity and refresh successfully when access changes. Restrict or remove stale local copies if you can no longer sync. Embeddings, reranking, chat and OpenCode can send excerpts to your configured providers. OpenCode citations include wiki URLs.
 
 ## Configure remote models
 
@@ -323,7 +380,7 @@ rust-rag credential set embeddings
 rust-rag credential check embeddings
 ```
 
-Replace `embeddings` with `reranker` or `chat` for the other sections. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
+Replace `embeddings` with `reranker`, `chat` or `confluence` for the other sections. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
 
 | Platform | Provider |
 | --- | --- |
@@ -507,7 +564,7 @@ The plugin also registers `rag_status`, `rag_search` and `rag_ask`. Set `RUST_RA
 
 * Use a trusted configuration, tokenizer and corpus. Configuration selects endpoints, credential variable names and file access. Review the dry run before remote indexing. Ignore rules and extensions alone cannot identify secrets.
 * The SQLite database contains readable excerpts and absolute paths. Keep the database and its sidecar files out of source control. OpenCode sends retrieved references to its model provider, including in lexical mode. Vector and hybrid modes also send automatic lookup queries to the embedding endpoint.
-* PDFs need an embedded text layer. Use OCR first for scans. Password-protected documents requiring a password are unsupported. DOCX extraction covers body paragraphs and tables. XLSX extraction includes hidden worksheets, cell addresses, dates and cached values. It does not recalculate formulas.
+* PDFs need an embedded text layer. Use OCR first for scans. Password-protected documents requiring a password are unsupported. DOCX extraction covers body paragraphs, tables, headers, footers, footnotes and endnotes. XLSX extraction includes hidden worksheets, cell addresses, dates and cached values. It does not recalculate formulas.
 * Source line numbers are one-based. Document line ranges refer to extracted text inside a page, body or sheet. The parsers cap Office XML at 128 MiB and extracted document text at 64 MiB. These limits are not a sandbox for hostile files.
 
 ## Library and tests
@@ -518,6 +575,7 @@ The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+cargo test --locked --features confluence
 cd opencode
 npm ci
 npm run typecheck

@@ -14,6 +14,7 @@ mod budget;
 pub mod cache;
 mod chunk;
 pub mod config;
+mod confluence;
 pub mod credentials;
 pub mod diagnostics;
 pub mod discovery;
@@ -21,6 +22,7 @@ mod extract;
 mod fit;
 mod focus;
 mod http;
+mod incremental;
 mod index;
 mod injection;
 mod model;
@@ -68,6 +70,14 @@ pub struct Answer {
     pub sources: Vec<Hit>,
 }
 
+/// One indexed document, including files with no extractable chunks.
+#[derive(Debug, Serialize)]
+pub struct IndexedSource {
+    /// Local path or remote document URL, exactly as stored in the index.
+    pub path: String,
+    pub chunks: usize,
+}
+
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub database: PathBuf,
@@ -77,6 +87,9 @@ pub struct Status {
     pub files: usize,
     pub chunks: usize,
     pub dimension: Option<usize>,
+    /// Source paths are private by default. Request them with `status_with_files(true)`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<IndexedSource>>,
 }
 
 /// A blocking client. Each operation opens its own SQLite snapshot.
@@ -126,6 +139,12 @@ impl Rag {
     }
 
     pub fn status(&self) -> Result<Status> {
+        self.status_with_files(false)
+    }
+
+    /// Optionally list sources and counts from the same committed snapshot.
+    /// Reads only the index, without rescanning or fetching documents.
+    pub fn status_with_files(&self, include_files: bool) -> Result<Status> {
         let mut status = Status {
             database: self.config.paths.database.clone(),
             mode: self.config.retrieval.mode,
@@ -134,6 +153,7 @@ impl Rag {
             files: 0,
             chunks: 0,
             dimension: None,
+            sources: include_files.then(Vec::new),
         };
         if status.database.try_exists()? {
             let mut db = store::open(&status.database, false)?;
@@ -145,7 +165,24 @@ impl Rag {
                     == self
                         .config
                         .signature(self.config.tokenizer_bytes()?.as_deref())?;
-                (status.files, status.chunks) = store::counts(&tx)?;
+                if let Some(sources) = &mut status.sources {
+                    let mut stmt = tx.prepare(
+                        "SELECT f.path, (SELECT count(*) FROM chunks c WHERE c.file_id = f.id)
+                         FROM files f ORDER BY f.path",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let chunks = row.get(1)?;
+                        sources.push(IndexedSource {
+                            path: row.get(0)?,
+                            chunks,
+                        });
+                        status.chunks += chunks;
+                    }
+                    status.files = sources.len();
+                } else {
+                    (status.files, status.chunks) = store::counts(&tx)?;
+                }
             }
         }
         Ok(status)

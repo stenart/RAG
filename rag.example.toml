@@ -28,8 +28,25 @@ database = ".rust-rag/index.sqlite3"
 # Glob patterns are relative to each root. Use **/ to match at any depth.
 exclude = ["**/private/**", "**/secrets.*", "**/*.min.js", "**/*.lock"]
 max_bytes = 16777216
+# Check 'index --dry-run' before disabling .ignore and .gitignore rules.
+respect_ignore_files = true
+# Set false to hash every file when size and timestamps are unreliable.
+fast_incremental = true
 # Uncomment to replace the built-in extension list.
 # extensions = ["pdf", "docx", "xlsx", "md", "rs", "py", "ts"]
+
+# Optional Confluence Data Center 10 page sync during 'index'.
+# Build with --features confluence. Use roots = [] above for a wiki-only index.
+# Use your server's context path without /rest/api. Never put a PAT in TOML.
+# [confluence]
+# enabled = true
+# base_url = "https://wiki.example.org/confluence"
+# spaces = ["ENG", "OPS"]
+# api_key_env = "RUST_RAG_CONFLUENCE_PAT"
+# Instead of api_key_env, choose the OS store and run 'rust-rag credential set confluence'.
+# api_key_keyring = "company-wiki"
+# page_size = 50
+# max_pages = 10000
 
 [chunking]
 # Units are Unicode characters by default, tokens with paths.tokenizer.

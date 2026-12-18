@@ -274,6 +274,30 @@ fn explicit_credential_source_replaces_inherited_keyring_setting() -> Result<()>
 }
 
 #[test]
+#[cfg(feature = "confluence")]
+fn confluence_url_override_clears_the_inherited_pat_source() -> Result<()> {
+    let p = Fixture::new()?;
+    fs::write(
+        &p.user,
+        "[confluence]\nenabled=true\nbase_url='https://wiki.example.org'\nspaces=['ENG']\napi_key_env='WIKI_PAT'",
+    )?;
+    let config = p.project.join("rag.toml");
+    fs::write(
+        &config,
+        "[confluence]\nbase_url='https://other.example.org'",
+    )?;
+    let out = p.cli().args(["config", "validate"]).output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("confluence.api_key_env"));
+    fs::write(
+        &config,
+        "[confluence]\nbase_url='https://other.example.org'\napi_key_keyring='separate-wiki'",
+    )?;
+    p.run(&["config", "validate"])?;
+    Ok(())
+}
+
+#[test]
 fn disabling_merging_restores_single_file_init_and_grant_scope() -> Result<()> {
     let p = Fixture::new()?;
     fs::write(&p.user, "[chat]\nmodel='shared'")?;
