@@ -2,6 +2,8 @@
 
 Search documents and code from a Rust library, a command line, or OpenCode. The index lives in a SQLite file. You can search offline, use an OpenAI-compatible embedding model, or combine keyword and vector results. The `ask` command sends selected excerpts to a chat model and shows numbered sources when the answer cites them.
 
+Use [resumable indexing](#resume-an-interrupted-index), [scheduled refreshes](docs/watch.md), [portable snapshots](docs/snapshots.md) and [source plugins](docs/plugins.md) for larger collections.
+
 See the [project roadmap](roadmap.md) for planned work, linked issues, and completed features.
 
 ## Try it locally
@@ -42,21 +44,59 @@ The full starter uses local keyword search. A project that inherits user setting
 
 ### Incremental indexing
 
-Run **`rust-rag index` again** after changes. Each run scans the roots and removes deleted or excluded sources. With unchanged indexing settings, matching file sizes, timestamps and platform file metadata let Rust RAG skip reading, parsing and embedding unchanged files. When metadata changes it checks the content hash, so touching a file alone does not force re-embedding. There is no background watcher.
+Run **`rust-rag index` again** after changes. Each run scans the roots and removes deleted or excluded sources. With unchanged indexing settings, matching file sizes, timestamps and platform file metadata let Rust RAG skip reading, parsing and embedding unchanged files. When metadata changes it checks the content hash, so touching a file alone does not force re-embedding. Start [`rust-rag watch`](docs/watch.md) to keep it current automatically.
 
-The first refresh of an older index populates the metadata table and re-reads DOCX and XLSX files once for the improved extractors. For filesystems or sync tools that can preserve metadata across same-size edits, set `fast_incremental = false` under `[files]` to hash every file on each pass. Unchanged content still reuses its chunks. In `rust-rag --json index`, `metadata_reused` counts the subset of `unchanged` local files whose bytes were never read.
+The first refresh of an older index populates the metadata table and re-reads DOCX and XLSX files once for the improved extractors. For filesystems or sync tools that can preserve metadata across same-size edits, set `fast_incremental = false` under `[files]` to hash every file on each pass. Unchanged content still reuses its chunks. In `rust-rag --json index`, `metadata_reused` counts local files whose metadata allowed Rust RAG to skip reading their bytes. These files can still receive new vectors if the embedding model changes.
 
 The index refresh uses one SQLite transaction. A fatal error rolls back the refresh, so readers can continue using the last completed index with its original settings. Requests already sent to a provider cannot be recalled.
 
 * `index --dry-run` lists candidate paths and oversized files without parsing or sending content.
-* `index --skip-errors` omits unreadable local documents and removes any earlier indexed versions of them. Filesystem, Confluence and model failures still abort the refresh.
+* `index --skip-errors` omits unreadable local documents and removes any earlier indexed versions of them. Filesystem, plugin synchronization and model failures still interrupt the refresh.
 * `index --rebuild` processes the entire corpus. Use it if a provider replaces a model behind an unchanged model ID.
 * `status` checks stored settings and counts without rescanning. **`status --files`** lists each indexed path or wiki URL with its chunk count. The JSON form adds `sources` with `path` and `chunks` for each entry.
+
+### Resume an interrupted index
+
+After a failed file, page, or provider request, inspect the saved progress and continue from the failed work.
+
+```sh
+rust-rag status
+rust-rag index --resume
+```
+
+| Command | Effect |
+| --- | --- |
+| `index --resume` | Resume the unfinished manual run, including a previous rebuild. |
+| `index --resume --skip-errors` | Continue past an unreadable local document and remove any earlier indexed copy. |
+| `index` | Discard unfinished manual work and run a fresh incremental scan against the last committed index. |
+| `index --rebuild` | Discard unfinished work and force full extraction and embedding. |
+| `index --dry-run` | Preview local candidates and enabled plugin names without contacting source servers or changing the checkpoint. |
+
+Each changed document's chunks and each validated embedding response are saved separately from the searchable index. This works even with the model cache off, including requests split to fit a context window. A retry inventories the sources again, so edits or deletions made during downtime take effect. Matching saved chunks and vectors are reused. Only a successful refresh publishes changes. Searches and exports continue to see the last committed version.
+
+`rust-rag --json status` includes `checkpoint` when manual work is pending. It reports the stage, processed and total counts when available, completed staged documents, saved embedding batches and whether the current configuration is compatible. The final JSON report includes `resumed`, `recovered` and `recovered_vectors`. Missing or incompatible checkpoints cause `--resume` to fail. Check the configuration before running a fresh `index`.
+
+Changing roots or filters reconciles membership and preserves compatible documents. Changing the embedding model regenerates vectors from existing chunks when compatible. Changing chunk size, overlap or the shared chunk tokenizer requires splitting the documents again. Poll intervals, retry settings and answer preferences do not force re-embedding.
+
+**Keep the private work directory next to the index on a protected local disk.** Its name starts with `.rust-rag-work-`. Unfinished work includes unencrypted text and vectors. Completed checkpoints are removed after publication. Allow extra disk space for work in progress. Distribute only an authorized snapshot.
+
+### Scheduled updates and sharing
+
+Run `rust-rag watch` under the publishing user's account. By default it scans local roots every minute and checks each remote instance every 15 minutes. Set `[watch]` intervals or a plugin's `interval_seconds` to change those times. The watcher resumes its own checkpoints, backs off after failures, and never grants permissions. Manual runs share its writer lock and use a separate checkpoint. See [running at login on Windows, Linux and macOS](docs/watch.md).
+
+To publish a searchable copy, set `relative_root = "."` under `[paths]` on the publisher, with all local roots under that directory. Use a new destination for each export.
+
+```sh
+rust-rag index
+rust-rag snapshot ./shared/knowledge.sqlite3
+```
+
+Recipients point `paths.database` at a local copy. Set `paths.relative_root` to the recipient's checkout to expand citations, or omit it to display relative keys. They can search the snapshot without the original files, source plugins or wiki credentials. Model services still need their own configuration. **Anyone with the snapshot can read its indexed content.** See [sharing a searchable index](docs/snapshots.md) for the publisher and recipient configurations.
 
 ### Troubleshooting missing documents
 
 1. Run `rust-rag doctor` and `rust-rag index --dry-run`. If a file is absent, check the [roots, ignore rules and extension list](#paths-and-filters). A custom `files.extensions` replaces the defaults. Files larger than `files.max_bytes` (16 MiB by default) appear separately as oversized.
-2. If the file is eligible, run `rust-rag index --trace` and inspect extraction errors. A PDF needs a text layer. Run OCR on scans first. Save Excel workbooks with calculated formula results. Documents with no usable text or cell values produce an explicit error.
+2. If the file is eligible, check `rust-rag status`. Use `rust-rag index --resume --trace` for compatible saved work or `rust-rag index --trace` to start fresh. Inspect any extraction errors. A PDF needs a text layer. Run OCR on scans first. Save Excel workbooks with calculated formula results. Documents with no usable text or cell values produce an explicit error.
 3. Check `rust-rag status --files`, then use `rust-rag search` with a distinctive phrase. A file with indexed chunks may still fall below the ranking or automatic context thresholds for a particular question.
 
 ### Indexing progress and tracing
@@ -80,9 +120,9 @@ rust-rag --json index --progress always
 rust-rag --json index --progress json --trace 2>index-events.jsonl
 ```
 
-Set `--progress` or `RUST_RAG_PROGRESS` to `auto` (default), `always`, `never` or `json`. The default hides progress when `--json` is active. `always` shows terminal progress with either output format. `never` suppresses progress and preserves error reporting. The dry run only lists planned files.
+Set `--progress` or `RUST_RAG_PROGRESS` to `auto` (default), `always`, `never` or `json`. The default hides progress when `--json` is active. `always` shows terminal progress with either output format. `never` suppresses progress and preserves error reporting. The dry run lists planned files, oversized files and configured plugin names without contacting the sources.
 
-For scripts, `--json index --progress json` keeps a single final JSON report on stdout. Read stderr line by line and select `event = "index_progress"` for the stage, `completed`, `total`, `percent`, `chunks`, `errors`, `oversized`, `elapsed_seconds` and `eta_seconds` (null when unavailable). During scanning, `total` is the number found so far. A fatal error produces a redacted `index_error` record. When enabled, trace records on this stream are JSON too. Redirect logs outside the indexed roots.
+For scripts, `--json index --progress json` keeps a single final JSON report on stdout. Read stderr line by line and select `event = "index_progress"` for the stage, `completed`, `total`, `percent`, `chunks`, `errors`, `oversized`, `elapsed_seconds` and `eta_seconds` (null when unavailable). During scanning, `total` is the number found so far. A fatal error produces a redacted `index_error` record with `checkpoint_saved` indicating whether progress was saved. When enabled, trace records on this stream are JSON too. Redirect logs outside the indexed roots.
 
 Rust callers can use `rag.index_with_progress(options, |progress| { /* update UI */ })`. The callback runs synchronously. Paths and file warnings are available to the callback but excluded from serialized progress. The library emits `tracing` events and leaves subscriber setup to the caller.
 
@@ -209,44 +249,79 @@ Set `paths.tokenizer` to a complete Hugging Face Tokenizers `tokenizer.json`, in
 
 Windows use tokenizer offsets into the original text. The loader disables padding, truncation and inserted special tokens. Chunk size targets the configured token count. Unicode boundaries, indentation and very sparse tokenizers can affect exact counts. Without a tokenizer, units are Unicode characters. Defaults are 1,200 units with 150 units of overlap. Set overlap below size. Keep enough room for the remote model's own special tokens.
 
-## Confluence Data Center 10
+## Source plugins
 
-The optional [Wasmtime plugin](plugins/confluence/README.md) indexes current pages from selected spaces on an on-premises server. The default build has no Wasmtime dependency. To install the CLI with the bundled plugin, run this from the repository root.
+The optional Wasmtime runtime includes Confluence Data Center 10 and GitHub Wiki. It also loads reviewed third-party packages through the [versioned WIT interface](plugins/wit/world.wit). The CLI embeds the bundled components, so only plugin authors need the [WAC build process](plugins/README.md).
 
 ```sh
-cargo install --locked --path . --features confluence --force
+cargo install --locked --path . --features plugins --force
 ```
 
-Add the following section to your configuration. Use the actual site URL including any context path, without `/rest/api`. Use space keys. Keep the existing local roots for a combined index, or set `roots = []` in the existing `[paths]` section for a wiki-only index.
+Each instance has its own schedule, scope, credentials and permissions. Review plugin access separately from project trust. The first interactive `index` can prompt for approval and missing OS credentials. OpenCode, JSON mode and the watcher require prior approval. Changes to component bytes, manifest, credential bindings or access scope require review again. Use `rust-rag plugins revoke <instance>` to withdraw approval. See [permissions and external plugin setup](docs/plugins.md).
+
+### Confluence Data Center 10
+
+Add this section to the publisher's configuration. Use the actual site URL including any context path, without `/rest/api`. Keep local roots for a combined index, or set `roots = []` under `[paths]` for remote sources only.
 
 ```toml
-[confluence]
+[plugins.company-wiki]
+plugin = "confluence"
 enabled = true
 base_url = "https://wiki.example.org/confluence"
 spaces = ["ENG", "OPS"]
-api_key_keyring = "company-wiki"
-page_size = 50
-max_pages = 10000
+interval_seconds = 1800
+
+[plugins.company-wiki.credentials.pat]
+keyring = "company-wiki"
+
+[plugins.company-wiki.attachments]
+enabled = true
+extensions = ["pdf", "docx", "xlsx"]
+max_bytes = 16777216
+
+[plugins.company-wiki.retry]
+max_retries = 3
+initial_delay_seconds = 2
+max_delay_seconds = 30
 ```
 
-Create a Confluence personal access token (PAT) for an account with read access to the intended spaces. For the [OS password store](#os-password-store), review the active configuration, grant trust for an automatically discovered project, then enter the PAT at the prompt.
+Review all configuration layers before granting project trust. For a project using the OS password store, enter your personal access token at the credential prompt.
 
 ```sh
 rust-rag config validate
 rust-rag trust grant
-rust-rag credential set confluence
-rust-rag credential check confluence
-rust-rag doctor
-rust-rag index --dry-run
+rust-rag plugins list
+rust-rag plugins inspect company-wiki
+rust-rag plugins approve company-wiki
+rust-rag credential set company-wiki.pat
 rust-rag index
 rust-rag status --files
 ```
 
-For environment-based credentials, **replace** `api_key_keyring` with `api_key_env = "RUST_RAG_CONFLUENCE_PAT"` and supply that variable to the indexing process. Skip the two credential commands. Keep the PAT out of TOML and command arguments. Changing the base URL in a higher configuration layer clears inherited credential settings. The Rust host uses bearer authentication, system trust roots and the configured [proxy](#system-certificates-and-proxies). HTTPS is required except for direct loopback tests. Redirects fail, so configure the final site URL.
+For environment credentials, replace `keyring` with `env = "RUST_RAG_CONFLUENCE_PAT"` and omit the credential command. Keep the PAT out of TOML and command arguments. The Rust host handles authentication, [system certificates and proxy settings](#system-certificates-and-proxies).
 
-Only a real `index` contacts Confluence. A dry run shows the number of configured spaces and local candidates. Each refresh lists page metadata and fetches bodies for new or changed pages. Page IDs, versions, titles, spaces and the component version determine reuse. A complete refresh removes pages no longer listed. `--rebuild` fetches all bodies. A failed request, inconsistent page version or exceeded page cap aborts the refresh even with `--skip-errors`. The plugin indexes storage-format page text, tables and code. It does not fetch attachments, comments, blog posts or dynamically generated macro content.
+Attachments are opt-in. The [Confluence connector](plugins/confluence/README.md) lists their revisions separately from page edits and uses the existing PDF, DOCX and XLSX readers. Unsupported or unreadable attachments do not block healthy pages. Failed extraction removes any old text on successful publication and the same rejected revision is skipped on future runs. Use `--rebuild` to force a retry. Image-only documents need OCR.
 
-**Treat the database as a private offline copy.** Search, `ask` and OpenCode read indexed pages without checking live permissions. Revoking a PAT or losing access does not erase the existing copy. Use a separate protected database per identity and refresh successfully when access changes. Restrict or remove stale local copies if you can no longer sync. Embeddings, reranking, chat and OpenCode can send excerpts to your configured providers. OpenCode citations include wiki URLs.
+If a page or attachment changes during retrieval, Rust RAG retries that item with refreshed metadata after 2, 4 and 8 seconds by default. It records the final consistent revision. A permission error or exhausted retry budget preserves the previous searchable copy and the checkpoint. Fix the cause and run `rust-rag index --resume`.
+
+**Upgrade from the original connector.** The `confluence` Cargo feature remains an alias. Existing `[confluence]` configuration and `credential set confluence` remain supported. Use `plugins approve confluence` and refresh once. Rebuild any external legacy component against the new source interface. Do not configure the same instance twice.
+
+### GitHub Wiki
+
+Install Git 2.31 or newer on the indexing machine. Name the GitHub.com repository without a URL or `.wiki.git` suffix. Omit the credential binding for public access.
+
+```toml
+[plugins.project-wiki]
+plugin = "github-wiki"
+enabled = true
+repository = "owner/repository"
+interval_seconds = 3600
+credentials.pat.keyring = "project-wiki"
+```
+
+Run `rust-rag plugins approve project-wiki` and, for the keyring binding, `rust-rag credential set project-wiki.pat`. The [GitHub Wiki guide](docs/github-wiki.md) covers private access, Git transport, supported text formats and incremental refreshes.
+
+**Protect all offline copies.** Search, `ask` and OpenCode read indexed pages without checking live permissions. Revoking a PAT or losing access does not erase existing data. Use a separate protected database per identity. Embeddings, reranking, chat and OpenCode can send excerpts to your configured providers. OpenCode citations include wiki URLs.
 
 ## Configure remote models
 
@@ -380,7 +455,7 @@ rust-rag credential set embeddings
 rust-rag credential check embeddings
 ```
 
-Replace `embeddings` with `reranker`, `chat` or `confluence` for the other sections. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
+Replace `embeddings` with `reranker`, `chat` or a plugin credential named `<instance>.<slot>`, such as `company-wiki.pat`. The original Confluence instance also accepts `confluence`. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
 
 | Platform | Provider |
 | --- | --- |
@@ -569,13 +644,14 @@ The plugin also registers `rag_status`, `rag_search` and `rag_ask`. Set `RUST_RA
 
 ## Library and tests
 
-The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer`, `citations` and `sources`, plus `verification` when requested. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
+The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `resume_index`, `snapshot`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout except for `watch`, which streams one JSON object per line. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer`, `citations` and `sources`, plus `verification` when requested. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo test --locked --features confluence
+cargo test --locked --all-features
+cargo test --locked --manifest-path plugins/Cargo.toml --workspace
 cd opencode
 npm ci
 npm run typecheck

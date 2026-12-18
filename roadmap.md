@@ -10,10 +10,18 @@ The roadmap covers the Rust library, CLI, and OpenCode plugin. Each planned item
 | v0.6.3 | Local CPU embeddings and strict offline mode | Planned |
 | v0.7.0 | Persistent memory and conversation-aware query rewriting | Planned |
 | v0.7.1 | Memory management, collections and privacy policies | Planned |
-| v0.8.0 | Background service, filesystem monitoring and HNSW indexing | Planned |
+| v0.8.0 | Background service, filesystem monitoring and HNSW indexing | Scheduled refresh available |
 | v0.9.0 | Structure-aware document extraction and Tree-sitter source indexing | Planned |
 | v0.9.1 | OCR, multilingual retrieval and citation verification | Planned |
 | v1.0.0 | Enterprise authentication, encryption, evaluation and production hardening | Planned |
+
+## Available on trunk
+
+- [x] [Resume interrupted indexing](README.md#resume-an-interrupted-index) with durable document and embedding checkpoints.
+- [x] [Portable snapshots](docs/snapshots.md) with relative local citations for offline readers.
+- [x] [Source plugins](docs/plugins.md) with reviewed capabilities, OS credentials and third-party WASM loading.
+- [x] [Confluence attachments](plugins/confluence/README.md) and incremental [GitHub Wiki](docs/github-wiki.md) retrieval.
+- [x] [Scheduled indexing](docs/watch.md) with separate local and remote intervals, retries and recovery.
 
 ## v0.6.1
 
@@ -63,7 +71,7 @@ Support explicit save, list, edit, and forget operations. Isolate projects by de
 ## v0.8.0
 
 - [ ] [Background service (#3)](https://github.com/stenart/RAG/issues/3) — Reuse loaded tokenizers and model clients across repeated lookups and prompt checks.
-- [ ] [Filesystem monitoring (#4)](https://github.com/stenart/RAG/issues/4) — Keep the index current after edits, renames, and deletions without repeated manual indexing.
+- [ ] [Filesystem monitoring (#4)](https://github.com/stenart/RAG/issues/4) — Scheduled polling covers edits, renames and deletions. Native filesystem events remain a future improvement.
 - [ ] [HNSW indexing (#5)](https://github.com/stenart/RAG/issues/5) — Use a graph index for faster similarity search and retain exact cosine search as a fallback.
 
 ## v0.9.0
