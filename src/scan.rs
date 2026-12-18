@@ -64,6 +64,7 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
     let mut files = BTreeSet::new();
     let mut oversized = BTreeSet::new();
     let mut reserved = cfg.sources.clone();
+    let plugin_dir = cfg.paths.plugins.canonicalize().ok();
     reserved.extend(
         crate::plugins::reserved(cfg)
             .iter()
@@ -141,6 +142,11 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
                         .is_some_and(|s| s.starts_with(".rust-rag-work-"))
                 })
                 || !supported(cfg, p)
+                // Skip installed packages even when no instance uses them.
+                // Other source files under a project's plugins/ remain eligible.
+                || (plugin_dir.as_deref().is_some_and(|dir| p.parent().and_then(Path::parent) == Some(dir))
+                    && (p.file_name().is_some_and(|f| f.eq_ignore_ascii_case("manifest.toml"))
+                        || p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))))
                 || reserved.iter().any(|r| r == p)
             {
                 continue;

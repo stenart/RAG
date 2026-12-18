@@ -1,4 +1,6 @@
 PRAGMA application_id = 0x52414731;
+-- Read-only snapshots retain the v1 query format. Live databases use v2
+-- so older writers cannot assume a URL identifies a single document.
 PRAGMA user_version = 1;
 
 CREATE TABLE metadata (
@@ -8,9 +10,10 @@ CREATE TABLE metadata (
 );
 CREATE TABLE files (
     id INTEGER PRIMARY KEY,
-    path TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL,
     digest TEXT NOT NULL
 );
+CREATE INDEX files_path ON files(path);
 CREATE TABLE chunks (
     id INTEGER PRIMARY KEY,
     file_id INTEGER NOT NULL REFERENCES files ON DELETE CASCADE,

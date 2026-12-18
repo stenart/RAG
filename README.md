@@ -44,6 +44,8 @@ The full starter uses local keyword search. A project that inherits user setting
 
 ### Incremental indexing
 
+**Index format upgrade.** The first write to an older live database upgrades it to format 2 so different plugin instances can index the same citation URL independently. Existing chunks and incremental metadata are preserved. Upgrade every CLI that opens the live database, including any running watcher, because older versions cannot open format 2. Read-only snapshots retain format 1.
+
 Run **`rust-rag index` again** after changes. Each run scans the roots and removes deleted or excluded sources. With unchanged indexing settings, matching file sizes, timestamps and platform file metadata let Rust RAG skip reading, parsing and embedding unchanged files. When metadata changes it checks the content hash, so touching a file alone does not force re-embedding. Start [`rust-rag watch`](docs/watch.md) to keep it current automatically.
 
 The first refresh of an older index populates the metadata table and re-reads DOCX and XLSX files once for the improved extractors. For filesystems or sync tools that can preserve metadata across same-size edits, set `fast_incremental = false` under `[files]` to hash every file on each pass. Unchanged content still reuses its chunks. In `rust-rag --json index`, `metadata_reused` counts local files whose metadata allowed Rust RAG to skip reading their bytes. These files can still receive new vectors if the embedding model changes.
@@ -240,7 +242,7 @@ Every root must exist. A root may name a file or a directory. Overlapping roots 
 
 Directory walks respect `.gitignore`, `.ignore` and Git exclude rules. Parent ignore files can apply even outside a Git repository. To include one ignored document, add its file path directly to `paths.roots`. To bypass ignore files across all roots, set `files.respect_ignore_files = false` and **review the dry run for private files** before indexing.
 
-Directory walks still skip hidden entries, nested symlinks and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. Extension, exclusion and size filters still apply. The scanner excludes all active TOML files, tokenizers, the index, the cache and any external Confluence component.
+Directory walks still skip hidden entries, nested symlinks and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. Extension, exclusion and size filters still apply. The scanner excludes all active TOML files, tokenizers, the index, the cache and plugin manifests and components.
 
 Omit `files.extensions` to use the [built-in list](src/scan.rs), which includes PDF, DOCX, XLSX, Markdown, text, many programming languages and common configuration formats. A custom list replaces the defaults. Extensions are case-insensitive. Extra extensions are read as UTF-8 text.
 
@@ -261,11 +263,18 @@ Windows use tokenizer offsets into the original text. The loader disables paddin
 
 ## Source plugins
 
-The optional Wasmtime runtime includes Confluence Data Center 10 and GitHub Wiki. It also loads reviewed third-party packages through the [versioned WIT interface](plugins/wit/world.wit). The CLI embeds the bundled components, so only plugin authors need the [WAC build process](plugins/README.md).
+The CLI loads WebAssembly source plugins from disk with Wasmtime. Install the host and build the Confluence Data Center 10, GitHub Wiki and offline example packages separately. **Upgrading from a CLI with embedded plugins?** Install the packages before your next remote refresh.
 
 ```sh
+# Run from the Rust RAG repository root.
 cargo install --locked --path . --features plugins --force
+rustup target add wasm32-unknown-unknown
+cargo run --locked --manifest-path plugins/Cargo.toml -- --output-dir "/path/to/project/plugins"
 ```
+
+Replace the output path with the `plugins` directory beside your project's `rag.toml`. The builder defaults to `./plugins` in the current working directory. To use a different installation directory, set `plugins` under `[paths]` in the configuration. See [installation and directory layout](docs/plugins.md#install-source-plugins).
+
+Run `rust-rag plugins` or `rust-rag plugins list` to see installed plugin IDs and configured instances. A single package can serve [several named instances](docs/plugins.md#configure-instances), such as two Confluence sites with separate tokens. Use the instance name for approvals and credentials.
 
 Each instance has its own schedule, scope, credentials and permissions. Review plugin access separately from project trust. The first interactive `index` can prompt for approval and missing OS credentials. OpenCode, JSON mode and the watcher require prior approval. Changes to component bytes, manifest, credential bindings or access scope require review again. Use `rust-rag plugins revoke <instance>` to withdraw approval. See [permissions and external plugin setup](docs/plugins.md).
 
@@ -303,6 +312,7 @@ rust-rag trust grant
 rust-rag plugins list
 rust-rag plugins inspect company-wiki
 rust-rag plugins approve company-wiki
+rust-rag credential list
 rust-rag credential set company-wiki.pat
 rust-rag index
 rust-rag status --files
@@ -457,10 +467,11 @@ api_key_keyring = "work-embeddings"  # account label only
 tokenizer_source = "remote"
 ```
 
-First confirm the active configuration files and endpoint. Then save the key at the hidden terminal prompt.
+Run `rust-rag credential` or `rust-rag credential list` to see model and plugin targets, their credential sources and which accept `credential set`. Listing never reads the password store or reveals secret values. Confirm the active configuration files and endpoint before saving a key at the hidden terminal prompt.
 
 ```sh
 rust-rag --json config-path
+rust-rag credential list
 rust-rag credential set embeddings
 rust-rag credential check embeddings
 ```
@@ -622,7 +633,7 @@ The retriever looks farther down the ranking to fill gaps. `overfetch` multiplie
 
 ## Connect OpenCode
 
-Build the current CLI from the repository root with `cargo install --locked --path . --features plugins --force`. The `plugins` feature includes the optional wiki sources. All CLI builds include the OpenCode adapter.
+All CLI builds include the OpenCode adapter. For wiki indexing, [install the plugin runtime and source packages](#source-plugins) on the indexing machine.
 
 In the project directory you open in OpenCode, run
 
@@ -664,6 +675,7 @@ The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered
 cargo fmt --all -- --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+rustup target add wasm32-unknown-unknown
 cargo test --locked --all-features
 cargo test --locked --manifest-path plugins/Cargo.toml --workspace
 cd opencode
@@ -674,4 +686,4 @@ npm test
 npm run test:opencode  # requires OpenCode and rust-rag on PATH
 ```
 
-Rust integration tests use temporary databases and loopback HTTP servers. The OpenCode test drives a real OpenCode host through all four tools using local model responses. No paid model calls are required.
+Rust integration tests use temporary databases and loopback HTTP servers. Plugin tests build their packages on demand. Set `RUST_RAG_TEST_PLUGINS` to an absolute [package directory](plugins/README.md#build-and-test) to reuse an existing build. The OpenCode test drives a real OpenCode host through all four tools using local model responses. No paid model calls are required.

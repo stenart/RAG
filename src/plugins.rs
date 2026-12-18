@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::{Config, config::Model, credentials, discovery, scan};
 
+mod inventory;
+pub use inventory::list_credentials;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Credential {
@@ -140,12 +143,6 @@ impl Instance {
             identifier(&self.plugin),
             "set plugins.{name}.plugin to the plugin ID"
         );
-        if self.manifest.is_none() {
-            ensure!(
-                matches!(self.plugin.as_str(), "confluence" | "github-wiki"),
-                "external plugin {name} requires a manifest path"
-            );
-        }
         if self.plugin == "github-wiki" {
             if self.base_url.is_empty() {
                 self.base_url = "https://github.com".into();
@@ -357,7 +354,8 @@ pub struct Route {
 }
 
 fn external(path: &Path) -> Result<(Manifest, PathBuf)> {
-    let bytes = scan::read_limited(path, 256 * 1024).context("cannot read plugin manifest")?;
+    let bytes = scan::read_limited(path, 256 * 1024)
+        .with_context(|| format!("cannot read plugin manifest {}", path.display()))?;
     let manifest: Manifest = toml::from_str(std::str::from_utf8(&bytes)?)
         .map_err(|_| anyhow::anyhow!("invalid plugin manifest TOML or unknown permissions"))?;
     let component = &manifest.component;
@@ -384,9 +382,9 @@ pub fn reserved(cfg: &Config) -> Vec<PathBuf> {
 }
 
 impl Manifest {
-    fn validate(&self, instance: &Instance) -> Result<()> {
+    fn validate_package(&self, id: &str) -> Result<()> {
         ensure!(
-            self.id == instance.plugin
+            self.id == id
                 && self.interface == "rust-rag:source@1.0.0"
                 && !self.version.is_empty()
                 && self.version.len() <= 96
@@ -399,22 +397,12 @@ impl Manifest {
                 "invalid plugin credential name or authentication scheme"
             );
         }
-        ensure!(
-            instance
-                .credentials
-                .keys()
-                .all(|k| self.credentials.contains_key(k)),
-            "credential is not declared by this plugin"
-        );
         if self.permissions.git {
             ensure!(
-                instance.base_url == "https://github.com"
-                    && instance.repository.as_deref().is_some_and(repository)
-                    && self
-                        .credentials
-                        .get("pat")
-                        .is_some_and(|s| s.scheme == "basic"),
-                "Git requires a GitHub.com wiki repository and a basic pat slot"
+                self.credentials
+                    .get("pat")
+                    .is_some_and(|s| s.scheme == "basic"),
+                "Git requires a basic pat slot"
             );
         }
         for r in &self.permissions.http {
@@ -443,60 +431,69 @@ impl Manifest {
         }
         Ok(())
     }
+
+    fn validate(&self, instance: &Instance) -> Result<()> {
+        ensure!(
+            instance
+                .credentials
+                .keys()
+                .all(|k| self.credentials.contains_key(k)),
+            "credential is not declared by this plugin"
+        );
+        if self.permissions.git {
+            ensure!(
+                instance.base_url == "https://github.com"
+                    && instance.repository.as_deref().is_some_and(repository),
+                "Git requires a GitHub.com wiki repository"
+            );
+        }
+        Ok(())
+    }
 }
 
-#[cfg(feature = "plugins")]
-fn package(cfg: &Config, name: &str, i: &Instance) -> Result<(Manifest, Vec<u8>)> {
+/// Directory packages and explicit manifest overrides use the same validation.
+/// A legacy component override still takes its permissions from the installed manifest.
+fn package(
+    cfg: &Config,
+    id: &str,
+    path: Option<&Path>,
+    legacy: bool,
+) -> Result<(Manifest, Vec<u8>)> {
     use sha2::{Digest, Sha256};
-    let read = |path: &Path| {
-        scan::read_limited(path, 8 * 1024 * 1024).context("cannot read plugin component")
-    };
-    let (manifest, bytes) = if let Some(path) = &i.manifest {
-        let (manifest, component) = external(path)?;
-        (manifest, read(&component)?)
+    let (mut manifest, mut component) = if let Some(path) = path {
+        external(path)?
     } else {
-        match i.plugin.as_str() {
-            "confluence" => {
-                let mut manifest: Manifest =
-                    toml::from_str(include_str!("../plugins/confluence/manifest.toml"))?;
-                let legacy = &cfg.confluence;
-                let data = if name == "confluence"
-                    && legacy.enabled
-                    && let Some(path) = &legacy.component
-                {
-                    manifest.component_sha256 = legacy
-                        .component_sha256
-                        .clone()
-                        .context("missing confluence.component_sha256")?;
-                    read(path)?
-                } else {
-                    include_bytes!("../plugins/confluence/confluence.wasm").to_vec()
-                };
-                (manifest, data)
-            }
-            "github-wiki" => (
-                toml::from_str(include_str!("../plugins/github-wiki/manifest.toml"))?,
-                include_bytes!("../plugins/github-wiki/github-wiki.wasm").to_vec(),
-            ),
-            _ => bail!("missing external manifest for {name}"),
-        }
+        ensure!(identifier(id), "invalid plugin ID");
+        let dir = cfg.paths.plugins.join(id);
+        let meta = fs::symlink_metadata(&dir).with_context(|| {
+            format!("cannot open plugin directory {}. Build and install the package or check paths.plugins", dir.display())
+        })?;
+        ensure!(
+            meta.is_dir(),
+            "expected a plugin directory at {}",
+            dir.display()
+        );
+        external(&dir.join("manifest.toml"))?
     };
+    manifest.validate_package(id)?;
+    let mut checksum = "manifest component_sha256";
+    if legacy && let Some(path) = &cfg.confluence.component {
+        component = path.clone();
+        manifest.component_sha256 = cfg
+            .confluence
+            .component_sha256
+            .clone()
+            .context("missing confluence.component_sha256")?;
+        checksum = "confluence.component_sha256";
+    }
+    let bytes = scan::read_limited(&component, 8 * 1024 * 1024)
+        .with_context(|| format!("cannot read plugin component {}", component.display()))?;
     let digest = format!("{:x}", Sha256::digest(&bytes));
     ensure!(
         digest.eq_ignore_ascii_case(&manifest.component_sha256),
-        "plugin {name} does not match {}",
-        if cfg.confluence.enabled && name == "confluence" && cfg.confluence.component.is_some() {
-            "confluence.component_sha256"
-        } else {
-            "manifest component_sha256"
-        }
+        "plugin {id} does not match {checksum}"
     );
     Ok((manifest, bytes))
-}
-
-#[cfg(not(feature = "plugins"))]
-fn package(_: &Config, _: &str, _: &Instance) -> Result<(Manifest, Vec<u8>)> {
-    bail!("rebuild with --features plugins")
 }
 
 /// The grant includes the selected config path as well as the resolved path.
@@ -538,10 +535,19 @@ pub struct Approved {
 
 impl Approved {
     fn review(cfg: &Config, name: &str) -> Result<Self> {
-        let mut instance = instances(cfg)?
+        let instance = instances(cfg)?
             .remove(name)
             .with_context(|| format!("no enabled plugin named {name}"))?;
-        let (manifest, bytes) = package(cfg, name, &instance)?;
+        Self::from_instance(cfg, name, instance)
+    }
+
+    fn from_instance(cfg: &Config, name: &str, mut instance: Instance) -> Result<Self> {
+        let (manifest, bytes) = package(
+            cfg,
+            &instance.plugin,
+            instance.manifest.as_deref(),
+            name == "confluence" && cfg.confluence.enabled,
+        )?;
         manifest.validate(&instance)?;
         // Register required slots before asking for approval. Optional slots
         // remain unbound until explicitly configured (e.g. public GitHub).
@@ -628,7 +634,7 @@ impl Approved {
 
     fn summary(&self) -> Result<Value> {
         Ok(json!({
-            "name":self.name,"plugin":self.manifest.id,"version":self.manifest.version,
+            "name":self.name,"plugin":self.manifest.id,"version":self.manifest.version,"enabled":true,
             "component_sha256":self.manifest.component_sha256,
             "base_url":self.instance.base_url,"repository":self.instance.repository,
             "spaces":self.instance.spaces,"attachments":self.instance.attachments,
@@ -775,13 +781,7 @@ pub fn credential(cfg: &Config, target: &str) -> Result<Model> {
 
 pub fn manage(cfg: &Config, action: &str, name: Option<&str>, json: bool) -> Result<()> {
     let output = match action {
-        "list" => {
-            let mut list = Vec::new();
-            for id in instances(cfg)?.keys() {
-                list.push(Approved::review(cfg, id)?.summary()?);
-            }
-            json!({"plugins":list})
-        }
+        "list" => return inventory::list_plugins(cfg, json),
         "inspect" | "approve" => {
             let plugin = Approved::review(cfg, name.context("expected plugin name")?)?;
             if action == "approve" {

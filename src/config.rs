@@ -83,6 +83,8 @@ pub struct Paths {
     /// Common base for portable local file keys. Resolve it in the declaring TOML.
     pub relative_root: Option<PathBuf>,
     pub database: PathBuf,
+    /// Directory of installed source plugin packages, one subdirectory per ID.
+    pub plugins: PathBuf,
     pub tokenizer: Option<PathBuf>,
 }
 
@@ -437,6 +439,7 @@ impl Default for Paths {
             roots: vec![".".into()],
             relative_root: None,
             database: ".rust-rag/index.sqlite3".into(),
+            plugins: "plugins".into(),
             tokenizer: None,
         }
     }
@@ -598,6 +601,7 @@ impl Config {
             resolve(root, "paths", "roots")?;
         }
         resolve(&mut cfg.paths.database, "paths", "database")?;
+        resolve(&mut cfg.paths.plugins, "paths", "plugins")?;
         for (entry, section, key) in [
             (&mut cfg.paths.relative_root, "paths", "relative_root"),
             (&mut cfg.cache.path, "cache", "path"),
@@ -786,5 +790,42 @@ impl Config {
                 fs::read(path).with_context(|| format!("cannot read tokenizer {}", path.display()))
             })
             .transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_directory_follows_the_declaring_layer_or_primary_by_default() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let user = root.join("user");
+        let project = root.join("project");
+        let parse = |defaults: &str, overrides: &str| {
+            let layer = |dir: &Path, raw: &str| Source {
+                selected: dir.join("rag.toml"),
+                file: dir.join("rag.toml"),
+                raw: raw.into(),
+            };
+            Config::parse(&[layer(&user, defaults), layer(&project, overrides)])
+        };
+        assert_eq!(parse("", "")?.paths.plugins, project.join("plugins"));
+        let shared = "[paths]\nplugins = 'shared packages'";
+        assert_eq!(
+            parse(shared, "[paths]\nroots = ['docs']")?.paths.plugins,
+            user.join("shared packages")
+        );
+        assert_eq!(
+            parse(shared, "[paths]\nplugins = 'connectors'")?
+                .paths
+                .plugins,
+            project.join("connectors")
+        );
+        let absolute = format!("[paths]\nplugins = {}", toml::Value::try_from(&user)?);
+        assert_eq!(parse("", &absolute)?.paths.plugins, user);
+        assert!(parse(shared, "[paths]\nplugins = ''").is_err());
+        Ok(())
     }
 }

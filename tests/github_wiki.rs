@@ -2,6 +2,8 @@
 //! file transport. No request goes to GitHub. All pages are synthetic.
 #![cfg(all(unix, feature = "plugins"))]
 
+mod common;
+
 use std::{
     env, fs,
     io::Write,
@@ -50,6 +52,7 @@ fn github_wiki_is_scoped_incremental_and_preserves_a_failed_snapshot() -> Result
     for path in [&project, &upstream, &bin] {
         fs::create_dir(path)?;
     }
+    common::install_plugin(&project, "github-wiki")?;
     fixture_git(
         &upstream,
         &["init", "--template=", "--object-format=sha1", "-b", "docs"],

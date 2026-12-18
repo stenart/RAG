@@ -1,6 +1,8 @@
-//! End-to-end tests through the bundled WAC component and a local Data Center API.
+//! End-to-end tests through an installed WAC component and a local Data Center API.
 //! An unexpected HTTP request (including redundant downloads) fails the test.
 #![cfg(feature = "plugins")]
+
+mod common;
 
 use std::{
     fs,
@@ -119,6 +121,7 @@ impl Site {
         let dir = tempdir()?;
         let project = dir.path().join("project");
         fs::create_dir(&project)?;
+        common::install_plugin(&project, "confluence")?;
         let server = Server::http("127.0.0.1:0").unwrap();
         fs::write(
             project.join("rag.toml"),

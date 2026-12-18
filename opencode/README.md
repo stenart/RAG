@@ -6,7 +6,7 @@ The index persists across sessions. The plugin does not write conversations to t
 
 ## Install or upgrade
 
-Build the current CLI from the Rust RAG repository root. The adapter is included in every build. The optional `plugins` feature adds the WASM source plugins such as Confluence and GitHub Wiki.
+Build the current CLI from the Rust RAG repository root. The adapter is included in every build. The optional `plugins` feature enables the Wasmtime runtime for [separately installed source packages](../docs/plugins.md#install-source-plugins).
 
 ```sh
 cargo install --locked --path . --features plugins --force
@@ -165,7 +165,7 @@ After an interruption, check `rag_status` or run `rust-rag status` in the projec
 
 ### Wiki sources, scheduled updates and shared copies
 
-* For [Confluence pages and attachments](../docs/plugins.md) or [GitHub Wiki](../docs/github-wiki.md), point `RUST_RAG_BIN` at a CLI built with `--features plugins`. GitHub Wiki also requires Git on the indexing user's PATH. In a terminal, run `rust-rag plugins list` and review each instance with `rust-rag plugins inspect NAME`. Use `rust-rag plugins approve NAME` only after review. Project trust and plugin approval are separate. OpenCode cannot approve access or register credentials. To keep personal access tokens out of its environment, use the OS password store or run indexing separately.
+* To index [Confluence pages and attachments](../docs/plugins.md) or [GitHub Wiki](../docs/github-wiki.md), point `RUST_RAG_BIN` at a CLI built with `--features plugins` and [install the source packages](../docs/plugins.md#install-source-plugins) under `paths.plugins`. GitHub Wiki also requires Git on the indexing user's PATH. In a terminal, run `rust-rag plugins list` and review each instance with `rust-rag plugins inspect NAME`. Use `rust-rag plugins approve NAME` only after review. Project trust and plugin approval are separate. OpenCode cannot approve access or register credentials. To keep personal access tokens out of its environment, use the OS password store or run indexing separately.
 * Run [`rust-rag watch`](../docs/watch.md) separately for scheduled updates. The default local and remote intervals are 60 and 900 seconds respectively. Each plugin can override its remote interval. The watcher retries its own checkpoints independently. OpenCode never starts the watcher. Automatic retrieval uses the most recent committed index and never polls the wiki.
 * To use a [read-only snapshot](../docs/snapshots.md), set `paths.database` to the exported SQLite file and optionally set `paths.relative_root` to the recipient's checkout. Leave `RUST_RAG_ENABLE_INDEX` unset. Searching a shared copy requires no source plugin credentials. Access changes on the wiki do not erase existing copies. OpenCode's provider can receive page text, attachment excerpts, titles and citation URLs.
 

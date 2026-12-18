@@ -11,6 +11,60 @@ use rust_rag::Rag;
 use tempfile::tempdir;
 
 #[test]
+fn listing_describes_settable_targets_without_accessing_secrets() -> Result<()> {
+    let dir = tempdir()?;
+    let config = dir.path().join("rag.toml");
+    fs::write(
+        &config,
+        r#"
+[embeddings]
+base_url = "https://models.invalid/v1"
+api_key_keyring = "work"
+[chat]
+api_key_env = "TEST_SECRET"
+[reranker]
+api_key_keyring = "no-url"
+"#,
+    )?;
+    let run = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rust-rag"))
+            .arg("--config")
+            .arg(&config)
+            .env("RUST_RAG_MERGE_CONFIG", "0")
+            .env("TEST_SECRET", "must-stay-private")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent-rust-rag-test/bus",
+            )
+            .args(args)
+            .output()
+    };
+    let plain = run(&["credential"])?;
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    let text = String::from_utf8(plain.stdout)?;
+    assert!(text.contains("embeddings") && text.contains("credential set"));
+    assert!(!text.contains("must-stay-private"));
+    let output = run(&["--json", "credential", "list"])?;
+    assert!(output.status.success());
+    let list: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert!(!list.to_string().contains("must-stay-private"));
+    assert_eq!(list["errors"], serde_json::json!([]));
+    assert_eq!(
+        list["credentials"],
+        serde_json::json!([
+            {"target":"embeddings", "source":"keyring", "settable":true},
+            {"target":"chat", "source":"env", "settable":false},
+            {"target":"reranker", "source":"keyring", "settable":false}
+        ])
+    );
+    Ok(())
+}
+
+#[test]
 fn explicit_key_sources_are_exclusive_and_loaded_only_for_model_calls() -> Result<()> {
     let dir = tempdir()?;
     let path = dir.path().join("rag.toml");

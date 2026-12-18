@@ -64,7 +64,12 @@ impl StoredKey {
         Self::open(model, section, &url)
     }
 
-    fn open(model: &Model, section: &str, url: &Url) -> Result<Self> {
+    /// Validate a target without initializing or accessing the password store.
+    pub(crate) fn check_target(model: &Model, section: &str) -> Result<()> {
+        Self::account(model, section, &model.endpoint_url(section)?).map(drop)
+    }
+
+    fn account<'a>(model: &'a Model, section: &str, url: &Url) -> Result<&'a str> {
         let account = model
             .api_key_keyring
             .as_deref()
@@ -90,6 +95,11 @@ impl StoredKey {
             )),
             "no OS password store backend on this platform. Use api_key_env"
         );
+        Ok(account)
+    }
+
+    fn open(model: &Model, section: &str, url: &Url) -> Result<Self> {
+        let account = Self::account(model, section, url)?;
         Entry::new(&service(url, account), account)
             .map(Self)
             .map_err(store_error)

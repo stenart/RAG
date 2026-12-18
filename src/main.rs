@@ -71,12 +71,16 @@ enum Operation {
     /// Inspect or empty the persistent model cache.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Manage API keys in the operating system password store.
-    #[command(subcommand)]
-    Credential(CredentialCommand),
-    /// Manage installed source plugin permissions.
-    #[command(subcommand)]
-    Plugins(PluginCommand),
+    /// List credential targets or manage keys in the operating system password store.
+    Credential {
+        #[command(subcommand)]
+        command: Option<CredentialCommand>,
+    },
+    /// List installed source plugins or manage permissions for named instances.
+    Plugins {
+        #[command(subcommand)]
+        command: Option<PluginCommand>,
+    },
     /// Install or check the OpenCode adapter without loading a RAG configuration.
     #[command(subcommand)]
     Opencode(opencode::Command),
@@ -132,10 +136,17 @@ enum Operation {
 
 #[derive(Subcommand)]
 enum PluginCommand {
+    /// Show installed packages, declared credentials and configured instances.
     List,
-    Inspect { name: String },
-    Approve { name: String },
-    Revoke { name: String },
+    Inspect {
+        name: String,
+    },
+    Approve {
+        name: String,
+    },
+    Revoke {
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +175,8 @@ enum CacheCommand {
 
 #[derive(Subcommand)]
 enum CredentialCommand {
+    /// Show model and plugin targets without reading any secrets.
+    List,
     /// Save or replace a key, prompting without terminal echo by default.
     Set {
         model: String,
@@ -178,8 +191,9 @@ enum CredentialCommand {
 }
 
 fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Result<()> {
-    use CredentialCommand::{Check, Delete, Set};
+    use CredentialCommand::{Check, Delete, List, Set};
     let name = match &command {
+        List => return rust_rag::plugins::list_credentials(cfg, json),
         Set { model, .. } | Check { model } | Delete { model } => model.as_str(),
     };
     let credential;
@@ -194,6 +208,7 @@ fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Re
     };
     let entry = StoredKey::for_model(settings, name)?;
     let result = match command {
+        List => unreachable!("listing is handled before opening the password store"),
         Set { stdin, .. } => {
             if stdin {
                 anyhow::ensure!(
@@ -271,7 +286,23 @@ fn print_source(hit: &Hit) {
 }
 
 fn load(cli: &Cli) -> Result<Config> {
-    let mut selected = discovery::select(cli.config.as_deref())?.context(
+    let selected = discovery::select(cli.config.as_deref())?;
+    // Let a new installation discover packages and model targets before init.
+    // Explicit, malformed or untrusted configurations must still fail closed.
+    if selected.is_none()
+        && !cli.require_trust
+        && matches!(
+            cli.command,
+            Operation::Plugins {
+                command: None | Some(PluginCommand::List)
+            } | Operation::Credential {
+                command: None | Some(CredentialCommand::List)
+            }
+        )
+    {
+        return apply_overrides(cli, Config::default());
+    }
+    let mut selected = selected.context(
         "no rag.toml found. Run rust-rag init, rust-rag init --user, or specify --config",
     )?;
     selected.requires_trust |= cli.require_trust;
@@ -474,8 +505,8 @@ database = ".rust-rag/index.sqlite3"
     }
     let cfg = load(&cli)?;
     match cli.command {
-        Operation::Plugins(command) => {
-            let (action, name) = match command {
+        Operation::Plugins { command } => {
+            let (action, name) = match command.unwrap_or(PluginCommand::List) {
                 PluginCommand::List => ("list", None),
                 PluginCommand::Inspect { name } => ("inspect", Some(name)),
                 PluginCommand::Approve { name } => ("approve", Some(name)),
@@ -496,7 +527,9 @@ database = ".rust-rag/index.sqlite3"
             println!("Configuration is valid. Run rust-rag doctor to check local resources.");
             return Ok(());
         }
-        Operation::Credential(command) => return manage_credential(&cfg, command, cli.json),
+        Operation::Credential { command } => {
+            return manage_credential(&cfg, command.unwrap_or(CredentialCommand::List), cli.json);
+        }
         Operation::Cache(CacheCommand::Stats) => {
             let stats = cache::stats(&cfg)?;
             if cli.json {
@@ -534,10 +567,10 @@ database = ".rust-rag/index.sqlite3"
         }
         Operation::Init { .. }
         | Operation::Opencode(_)
-        | Operation::Plugins(_)
+        | Operation::Plugins { .. }
         | Operation::Watch
         | Operation::ConfigPath
-        | Operation::Credential(_)
+        | Operation::Credential { .. }
         | Operation::Trust(_)
         | Operation::Config(_)
         | Operation::Doctor { .. }

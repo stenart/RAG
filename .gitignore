@@ -1,6 +1,10 @@
 /target/
 /plugins/confluence/target/
 /plugins/target/
+*.wasm
+/plugins/confluence/manifest.toml
+/plugins/github-wiki/manifest.toml
+/plugins/example/manifest.toml
 /rag.toml
 .rust-rag/
 .rust-rag-work-*/

@@ -1,9 +1,10 @@
 //! Exercise the composed plugin, host HTTP boundary and SQLite sync through the CLI.
 #![cfg(feature = "plugins")]
 
+mod common;
+
 use std::{
     fs,
-    path::Path,
     process::{Command, Output, Stdio},
     thread,
     time::Duration,
@@ -94,8 +95,7 @@ impl Wiki {
         let dir = tempdir()?;
         let server = Server::http("127.0.0.1:0").unwrap();
         let base = format!("http://{}/wiki", server.server_addr());
-        let component =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/confluence/confluence.wasm");
+        let component = common::install_plugin(dir.path(), "confluence")?.join("confluence.wasm");
         let roots = if enabled { "[]" } else { "['docs']" };
         let opt_in = if enabled { "enabled = true" } else { "" };
         fs::write(
@@ -282,7 +282,7 @@ fn component_mismatch_is_rejected_before_credentials_or_network() -> Result<()> 
 }
 
 #[test]
-fn built_in_connector_combines_local_and_wiki_sources_until_disabled() -> Result<()> {
+fn installed_connector_combines_local_and_wiki_sources_until_disabled() -> Result<()> {
     let wiki = Wiki::new(false)?;
     let root = wiki.dir.path();
     let local = root.join("docs/local.md");

@@ -423,22 +423,8 @@ fn publish(
         if let Some(p) = old.remove(&tuple) {
             tx.execute("DELETE FROM files WHERE id=?1", [p.id])?;
         }
-        // An old URL can acquire a different identity after a move, a plugin
-        // migration or a source rename. Never delete an unrelated live source.
-        if let Some(existing) = tx
-            .query_row("SELECT id FROM files WHERE path=?1", [&name], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()?
-        {
-            let replaced = old
-                .iter()
-                .find(|(_, p)| p.id == existing)
-                .map(|(k, _)| k.clone())
-                .context("two sources claimed the same citation URL or file path")?;
-            old.remove(&replaced);
-            tx.execute("DELETE FROM files WHERE id=?1", [existing])?;
-        }
+        // Citation URLs can overlap between instances. Only the (source,
+        // identity) pair in file_sources determines which document to replace.
         tx.execute(
             "INSERT INTO files(path,digest) VALUES(?1,?2)",
             [&name, &digest],

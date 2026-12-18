@@ -1,6 +1,6 @@
 # Confluence Data Center 10
 
-The Confluence source indexes current pages in selected spaces and can also index PDF, DOCX and XLSX attachments. Enable it with a CLI built using `--features plugins`. The older `--features confluence` flag remains an alias. See [source configuration and permissions](../../docs/plugins.md) for credential registration and approval.
+The Confluence source indexes current pages in selected spaces and can also index PDF, DOCX and XLSX attachments. [Install the host and source packages](../../docs/plugins.md#install-source-plugins), then confirm that `rust-rag plugins list` shows `confluence`. Use a [separate instance](../../docs/plugins.md#configure-instances) for each site.
 
 ## Configure the source
 
@@ -43,7 +43,7 @@ rust-rag status --files
 
 Use a token for an account with read access to the intended pages and files. Only an actual refresh contacts the wiki. Repeat `rust-rag index` for incremental synchronization or run [scheduled indexing](../../docs/watch.md). The example polls this source every 30 minutes. Keep the index, checkpoints and exported snapshots private. Querying the offline copy does not check live page permissions. Review where excerpts can be sent by configured model providers and OpenCode.
 
-The existing `[confluence]` configuration maps to an instance named `confluence`. Use `[confluence.attachments]` and `[confluence.retry]` in that configuration. Approve with `rust-rag plugins approve confluence`. A custom component built for the former Confluence-specific interface must be rebuilt against the [shared source interface](../wit/world.wit).
+The existing `[confluence]` configuration maps to an instance named `confluence`. It also needs the installed `confluence/manifest.toml`, even when `component` and `component_sha256` override the component. Use `[confluence.attachments]` and `[confluence.retry]` in that configuration. Approve with `rust-rag plugins approve confluence`. A custom component built for the former Confluence-specific interface must be rebuilt against the [shared source interface](../wit/world.wit).
 
 ## How a refresh works
 
@@ -57,4 +57,4 @@ The existing `[confluence]` configuration maps to an instance named `confluence`
 
 `page_size` accepts 1–200 entries. `max_pages` and `max_attachments` each accept 1–1,000,000 across all selected spaces. Exceeding an inventory cap aborts the refresh. `attachments.max_bytes` is per file and can be set up to 64 MiB. The ordinary HTTP response limit is 8 MiB. Reduce the page size if listings exceed that limit.
 
-The [manifest](manifest.toml) declares the REST routes and bearer token slot. The [host](../../src/runtime.rs) enforces the approved site URL and context path, applies TLS trust and proxy settings and supplies the token. Redirects fail. The component receives the responses without access to the token, filesystem or raw network sockets. See [building and testing source plugins](../README.md#build-and-test) for the WAC build and integration tests.
+The [manifest template](manifest.toml.in) declares the REST routes and bearer token slot. The [host](../../src/runtime.rs) enforces the approved site URL and context path, applies TLS trust and proxy settings and supplies the token. Redirects fail. The component receives the responses without access to the token, filesystem or raw network sockets. See [building and testing source plugins](../README.md#build-and-test) for the WAC build and integration tests.

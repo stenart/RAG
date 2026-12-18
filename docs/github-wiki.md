@@ -1,10 +1,10 @@
 # GitHub Wiki
 
-The bundled `github-wiki` source indexes an initialized GitHub.com project wiki. GitHub stores wiki pages in a separate `.wiki.git` repository. The plugin indexes the current pages, excluding the main repository, issues, pull requests and revision history.
+The `github-wiki` source indexes an initialized GitHub.com project wiki. GitHub stores wiki pages in a separate `.wiki.git` repository. The plugin indexes the current pages, excluding the main repository, issues, pull requests and revision history.
 
 ## Setup
 
-Install **Git 2.31 or newer** on the indexing user's `PATH`. Build Rust RAG from the repository root with `cargo install --locked --path . --features plugins --force`. Add one named instance per repository to your configuration.
+Install **Git 2.31 or newer** on the indexing user's `PATH`. [Install the host and source packages](plugins.md#install-source-plugins), then confirm that `rust-rag plugins list` shows `github-wiki`. Add one named instance per repository to your configuration. All instances can use the same installed package.
 
 ```toml
 [plugins.handbook]

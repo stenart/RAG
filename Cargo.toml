@@ -24,7 +24,7 @@ rpassword = "7.5"
 rusqlite = { version = "0.41.1", features = ["bundled", "fallible_uint"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = { version = "0.10", optional = true }
+sha2 = "0.10"
 source-sdk = { path = "plugins/source-sdk", optional = true }
 tempfile = "3"
 tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
@@ -37,7 +37,7 @@ zip = { version = "9.1", default-features = false, features = ["deflate"] }
 wasmtime = { version = "36.0.25", optional = true, default-features = false, features = ["std", "runtime", "component-model", "cranelift"] }
 
 [features]
-plugins = ["dep:sha2", "dep:wasmtime", "dep:base64", "dep:source-sdk"]
+plugins = ["dep:wasmtime", "dep:base64", "dep:source-sdk"]
 confluence = ["plugins"]
 
 [dev-dependencies]

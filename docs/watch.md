@@ -5,7 +5,7 @@ Start `rust-rag watch` in the same directory where you normally run `rust-rag in
 ## Set up the publisher
 
 1. Review the active configuration layers with `rust-rag --json config-path`. Set the intervals below in the publishing configuration. An automatically discovered project needs `rust-rag trust grant` after edits.
-2. Review and approve each plugin in a terminal, for example `rust-rag plugins approve company-wiki`. Set up its credentials in the same user account that will run the watcher. An unattended process cannot approve plugins.
+2. For remote indexing, [install the source packages](plugins.md#install-source-plugins) where the watcher can read them. Review `rust-rag plugins list` and approve each instance in a terminal, for example `rust-rag plugins approve company-wiki`. Use `rust-rag credential list` to find its targets and set up credentials as the user running the watcher. An unattended process cannot approve plugins.
 3. Run `rust-rag doctor` and `rust-rag index --dry-run` to check the settings and local file selection. The dry run does not contact remote sources.
 4. Start `rust-rag watch`. Its first run polls all sources, even if you just ran a manual refresh. Press Ctrl+C to stop. On Unix a service manager can also send SIGTERM. Shutdown waits for any in-flight blocking operation to return or time out.
 

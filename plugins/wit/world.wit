@@ -28,7 +28,7 @@ world plugin {
     export source;
 }
 
-// Internal WAC link for the bundled Confluence component.
+// Internal WAC link for the Confluence component.
 interface renderer {
     render: func(storage: string) -> result<string, string>;
 }

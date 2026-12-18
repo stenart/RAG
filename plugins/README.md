@@ -4,16 +4,24 @@ A source plugin is a WebAssembly Component Model package containing a component 
 
 ## Try the external example
 
-Build the CLI from the repository root with `cargo install --locked --path . --features plugins --force`. The [example](example/src/lib.rs) emits one document and needs no credentials, Git client or web access. Add the following to a test `rag.toml` at the repository root. Use a separate database to avoid replacing an existing index.
+The [example](example/src/lib.rs) emits one document and needs no credentials, Git client or web access. Build the CLI and packages from the repository root.
+
+```sh
+cargo install --locked --path . --features plugins --force
+rustup target add wasm32-unknown-unknown
+cargo run --locked --manifest-path plugins/Cargo.toml
+```
+
+Add the following to a test `rag.toml` at the repository root. Use a separate database to avoid replacing an existing index.
 
 ```toml
 [paths]
 roots = []
 database = ".rust-rag/example.sqlite3"
+plugins = "plugins"
 
 [plugins.notes]
 plugin = "example"
-manifest = "plugins/example/manifest.toml"
 base_url = "https://example.invalid"
 enabled = true
 
@@ -26,6 +34,7 @@ Check the active configuration layers before granting trust. Review the componen
 ```sh
 rust-rag --json config-path
 rust-rag trust grant
+rust-rag plugins list
 rust-rag plugins inspect notes
 rust-rag plugins approve notes
 rust-rag index
@@ -66,7 +75,7 @@ For `text`, send UTF-8 bytes. For `pdf`, `docx` or `xlsx`, use the original file
 
 ## Request a capability
 
-The host interface provides the following functions. The package [manifest](confluence/manifest.toml) must request the permissions in advance. The user must approve the instance. The Wasmtime linker does not provide WASI, filesystem, socket, environment or process access.
+The host interface provides the following functions. The package manifest must request the permissions in advance, as in the [Confluence template](confluence/manifest.toml.in). The user must approve the instance. The Wasmtime linker does not provide WASI, filesystem, socket, environment or process access.
 
 * `http(method, path, credential, body)` accepts a method, a relative request target including any query, a named credential slot or the empty string, and bytes. Use an empty body for GET and HEAD and a JSON payload for POST. For example, the Confluence guest uses `host::http("GET", "rest/api/content/42?expand=version,space,body.storage", "pat", &[])`. The host applies the credential, checks route and origin, enforces response limits and returns status and bytes. It rejects redirects. Treat any request failure as a failed operation. Avoid echoing provider responses in diagnostics.
 * `git-list()` returns the approved GitHub.com wiki's regular-file inventory as a JSON array of objects with `path`, `revision` (Git blob ID) and `size`. `git-read(path, revision)` reads a listed blob from the same snapshot. The [GitHub Wiki source](github-wiki/src/lib.rs) filters the entries, builds wiki citation URLs and requests changed content. See [GitHub Wiki setup and Git requirements](../docs/github-wiki.md).
@@ -84,6 +93,12 @@ cargo run --locked --manifest-path plugins/Cargo.toml
 cargo test --locked --features plugins
 ```
 
-The [builder](compose.rs) compiles the bundled Rust guests, embeds their WIT contracts with `wit-component` and uses WAC's `wac_graph::plug` to connect the [Confluence renderer](confluence/renderer/src/lib.rs) to its [REST connector](confluence/connector/src/lib.rs). It checks the resulting components' imports and exports. It replaces the three `.wasm` files and updates `component_sha256` in the sibling manifests. Commit reviewed guest changes with their matching binaries and manifests. Rebuild the CLI to refresh embedded components. External packages are read at runtime.
+The [builder](compose.rs) compiles the Rust guests, embeds their WIT contracts with `wit-component` and uses WAC's `wac_graph::plug` to connect the [Confluence renderer](confluence/renderer/src/lib.rs) to its [REST connector](confluence/connector/src/lib.rs). It checks the resulting components' imports and exports.
+
+Each package uses a tracked `manifest.toml.in` template. The builder writes `<id>/<id>.wasm` and `<id>/manifest.toml` with the computed `component_sha256` under `./plugins` by default. Commit only source and template changes. The CLI reads these generated packages from disk, so updating a guest requires no host rebuild.
+
+To install directly into another project's `paths.plugins` directory, append `-- --output-dir "/path/to/project/plugins"` to the `cargo run` command. The output path is relative to the builder's working directory unless absolute. The host resolves `paths.plugins` relative to the TOML file defining it, defaulting to `plugins` beside the primary configuration.
+
+The host integration tests build packages as needed. To test a specific build, set `RUST_RAG_TEST_PLUGINS` to the absolute directory containing the three generated packages. This variable affects tests only.
 
 For a new standalone plugin, build a component against the same WIT world and package it with the matching SHA-256 in its manifest. The component may use the host interface and must export `rust-rag:source/source@1.0.0`. A separate external package requires no change to the CLI or this workspace. Changing a package's code or permissions requires renewed user approval.

@@ -20,6 +20,9 @@ proxy = "system"
 [paths]
 roots = ["."]
 database = ".rust-rag/index.sqlite3"
+# Source packages live in <directory>/<plugin ID>/manifest.toml and a sibling
+# .wasm file. Default directory is "plugins" beside the primary configuration.
+# plugins = "plugins"
 # Optional common root for portable citations and 'rust-rag snapshot FILE'.
 # relative_root = "."
 # Shared local tokenizer for chunking and request budgets. Without a local
@@ -44,8 +47,13 @@ local_interval_seconds = 60
 remote_interval_seconds = 900
 max_backoff_seconds = 3600
 
-# Optional publisher plugins. Install with --features plugins.
+# Optional publisher plugins. Build the CLI with --features plugins.
+# Build source packages from the Rust RAG repository root with
+# rustup target add wasm32-unknown-unknown
+# cargo run --locked --manifest-path plugins/Cargo.toml -- --output-dir "/path/to/project/plugins"
+# Run 'rust-rag plugins list' and 'rust-rag credential list' to discover names.
 # Use roots = [] above for remote-only indexing. Never put tokens here.
+# Repeat a plugin ID under a different instance name for each site or repo.
 # Review 'rust-rag plugins inspect company-wiki' before approving access.
 # [plugins.company-wiki]
 # plugin = "confluence"
@@ -75,6 +83,12 @@ max_backoff_seconds = 3600
 # repository = "owner/repository"
 # interval_seconds = 3600
 # credentials.pat.keyring = "project-wiki" # omit for public access
+#
+# [plugins.team-wiki]
+# plugin = "github-wiki"
+# enabled = true
+# repository = "owner/another-repository"
+# credentials.pat.keyring = "team-wiki"
 
 [chunking]
 # Units are Unicode characters by default, tokens with paths.tokenizer.

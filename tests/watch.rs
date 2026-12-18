@@ -2,6 +2,9 @@
 //! isolated. Unix provides SIGTERM and allows redirecting the profile safely.
 #![cfg(unix)]
 
+#[cfg(feature = "plugins")]
+mod common;
+
 use std::{
     fs,
     path::Path,
@@ -218,6 +221,7 @@ env="TEST_WIKI_PAT"
 "#,
         server.server_addr()
     ))?;
+    common::install_plugin(&f.root().join("project"), "confluence")?;
     let mut approve = f
         .cli()
         .args(["plugins", "approve", "team"])

@@ -413,7 +413,7 @@ mod tests {
     fn manifest_binds_queries_ids_and_files_to_scope() -> Result<()> {
         let base = Url::parse("https://wiki.example.org/team/")?;
         let manifest: crate::plugins::Manifest =
-            toml::from_str(include_str!("../../plugins/confluence/manifest.toml"))?;
+            toml::from_str(include_str!("../../plugins/confluence/manifest.toml.in"))?;
         let mut instance = Instance {
             spaces: vec!["OPS".to_owned()],
             ..Default::default()
