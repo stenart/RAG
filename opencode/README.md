@@ -119,12 +119,16 @@ The JSON response contains `context`, the initial number of `chunks` and a `skip
 | --- | --- | --- |
 | `rag_status` | None | Inspect the local index |
 | `rag_search` | `query`, optional `top_k` | Retrieve excerpts and source locations |
-| `rag_ask` | `query`, optional `top_k` | Ask Rust RAG's chat model and return its answer and selected sources |
+| `rag_ask` | `query`, optional `top_k` and `verify` | Ask Rust RAG's chat model and return its answer, selected sources and any verification status |
 | `rag_index` | None | Refresh the index when explicitly enabled |
 
 Tool queries must contain text. `top_k` accepts 1–50 and uses `reranker.top_k` if enabled and configured, otherwise `retrieval.top_k`. Each call runs without a shell and returns JSON. The adapter limits manual tool output to 1 MiB and manual tool execution to 3 minutes, or 30 minutes for indexing. For larger jobs run `rust-rag index` in the terminal.
 
 `rag_ask` honors [`ask.citations`](../README.md#answers-and-citations). The default `auto` asks for direct answers to simple questions and citations for substantive claims or on request. The plugin forwards only sources selected for display, preserving their IDs. Older CLIs without a `citations` field return all sources. Tool results can include local paths and excerpts visible to OpenCode's provider. Use `rust-rag --json ask` in the terminal to inspect all evidence locally.
+
+**Optional verification** checks the draft against the retrieved passages. Set `verify = true` under `[ask]` in `rag.toml` to enable it by default. For one call, pass `"verify": true` or `"verify": false` to `rag_ask`. Omitting the argument uses the configured value, which defaults to `false`.
+
+When verification is enabled and matches exist, Rust RAG sends the draft and evidence to the same `[chat]` model and endpoint in one extra non-streaming request. This adds latency and may incur charges. The result includes a `verification` status of `supported`, `corrected`, `insufficient` or `no_matches`. With no matches, the check skips the extra request. OpenCode receives the final answer and status without the draft or raw verifier response. A second check by the same model can still miss errors.
 
 Automatic context injection runs separately. Its guidance also asks OpenCode to skip unnecessary citations. OpenCode's own model decides how to present the final answer.
 

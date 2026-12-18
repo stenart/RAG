@@ -129,7 +129,17 @@ model = "test"
                             (200, json!({"data": data}))
                         }
                         "/v1/chat/completions" => {
-                            (200, json!({"choices":[{"message":{"content":"OK [1]"}}]}))
+                            let review = body["messages"][1]["content"]
+                                .as_str()
+                                .unwrap()
+                                .contains("\nDraft:\n> ");
+                            let content = if review {
+                                json!({"verdict":"supported", "evidence":[{"id":1, "quote":"OK"}]})
+                                    .to_string()
+                            } else {
+                                "OK [1]".to_owned()
+                            };
+                            (200, json!({"choices":[{"message":{"content":content}}]}))
                         }
                         route => panic!("unexpected route {route}"),
                     };
@@ -339,6 +349,41 @@ fn chat_never_truncates_question_or_sends_an_empty_prompt() -> Result<()> {
     let (result, calls) = p.record(|| rag.ask(&question, None));
     assert_eq!(result?.sources.len(), 1);
     assert!(calls[0]["messages"].to_string().contains(&question));
+    Ok(())
+}
+
+#[test]
+fn review_uses_the_chat_tokenizer_and_controls_json_mode_only_for_the_second_pass() -> Result<()> {
+    let p = Project::new()?;
+    let passage = format!("Status OK {}", "星".repeat(500));
+    p.write("status.md", &passage)?;
+    for json_mode in [true, false] {
+        let settings = format!("[ask]\nverify = true\nverify_json_mode = {json_mode}");
+        let rag = p.open(
+            "chat",
+            &settings,
+            "context_limit = 512\ntokenizer = 'words.json'",
+        )?;
+        rag.index(Default::default())?;
+        let (result, calls) = p.record(|| rag.ask("Status?", None));
+        assert_eq!(result?.sources[0].text, passage);
+        assert_eq!(calls.len(), 2);
+        for request in &calls {
+            let messages = request["messages"].to_string();
+            assert!(messages.contains(&passage));
+            assert!(messages.split_whitespace().count() + 8 <= 512);
+            assert!(request.get("max_tokens").is_none());
+            assert!(request.get("max_completion_tokens").is_none());
+        }
+        assert!(calls[0].get("response_format").is_none());
+        if json_mode {
+            assert_eq!(calls[1]["response_format"], json!({"type": "json_object"}));
+        } else {
+            assert!(calls[1].get("response_format").is_none());
+        }
+    }
+    let rag = p.open("chat", "[ask]\nverify = true", "context_limit = 180")?;
+    assert_rejected(p.record(|| rag.ask("Status?", None)));
     Ok(())
 }
 

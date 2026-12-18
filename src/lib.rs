@@ -32,6 +32,7 @@ mod search;
 mod store;
 mod tokenize;
 pub mod trust;
+mod verify;
 
 use std::path::{Path, PathBuf};
 
@@ -45,6 +46,7 @@ pub use injection::InjectedContext;
 pub use progress::{IndexProgress, IndexStage};
 pub use scan::Plan;
 pub use search::Hit;
+pub use verify::Verification;
 
 #[derive(Debug, Default)]
 pub struct IndexOptions {
@@ -57,6 +59,9 @@ pub struct IndexOptions {
 #[derive(Debug, Serialize)]
 pub struct Answer {
     pub answer: String,
+    /// Present only when a verification pass was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<Verification>,
     /// Source IDs for display, in order of first mention.
     pub citations: Vec<usize>,
     /// All evidence sent to chat, including uncited excerpts for auditing.
@@ -166,16 +171,20 @@ impl Rag {
         fit::fit(&self.config, request)
     }
 
-    /// Send only the selected passages and question to the chat endpoint.
+    /// Answer from selected passages. With `ask.verify`, send the draft back
+    /// to the same endpoint for review before rendering local references.
     pub fn ask(&self, question: &str, top_k: Option<usize>) -> Result<Answer> {
-        let mut sources = search::for_answer(&self.config, question, top_k)?;
-        let mode = self.config.ask.citations;
-        let answer = if sources.is_empty() {
-            "No matching passages found in the index.".to_owned()
-        } else {
-            let remote = model::Remote::new(&self.config, &self.config.chat, "chat")?;
-            remote.answer(question, &mut sources, mode)?
-        };
-        Ok(answer::render(answer, sources, mode))
+        let sources = search::for_answer(&self.config, question, top_k)?;
+        let settings = &self.config.ask;
+        if sources.is_empty() {
+            return Ok(Answer {
+                answer: "No matching passages found in the index.".to_owned(),
+                verification: settings.verify.then_some(Verification::NoMatches),
+                citations: vec![],
+                sources,
+            });
+        }
+        let remote = model::Remote::new(&self.config, &self.config.chat, "chat")?;
+        remote.answer(question, sources, settings)
     }
 }

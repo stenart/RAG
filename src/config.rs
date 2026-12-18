@@ -126,6 +126,10 @@ pub enum CitationMode {
 #[serde(default, deny_unknown_fields)]
 pub struct AskSettings {
     pub citations: CitationMode,
+    /// Check the draft against the same passages in a second chat request.
+    pub verify: bool,
+    /// Ask compatible endpoints for a JSON object in the review response.
+    pub verify_json_mode: bool,
     /// Drop incidental partial keyword matches relative to the strongest BM25 score.
     pub min_lexical_ratio: f64,
 }
@@ -134,6 +138,8 @@ impl Default for AskSettings {
     fn default() -> Self {
         Self {
             citations: CitationMode::Auto,
+            verify: false,
+            verify_json_mode: true,
             min_lexical_ratio: 0.001,
         }
     }

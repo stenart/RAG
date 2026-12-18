@@ -243,12 +243,14 @@ rust-rag --json ask "What are the exceptions to the policy?"
 [ask]
 citations = "auto"
 min_lexical_ratio = 0.001
+verify = false
+verify_json_mode = true
 ```
 
 | `ask.citations` | What you see |
 | --- | --- |
 | `auto` | The model decides which claims need attribution. The CLI lists only sources referenced by valid markers such as `[2]` or `[1, 3]`. |
-| `always` | Requests inline citations. If the model supplies none, the CLI lists all passages sent to chat for review. |
+| `always` | Requests inline citations. If the model supplies none, the CLI lists the reviewer's supporting passages when verification is enabled, or all passages sent to chat otherwise. |
 | `never` | Requests an uncited answer and hides recognized citation markers and the source list. |
 
 Use `--json` to audit any mode. The `sources` array contains all passages sent to chat, including their local paths and adjusted line ranges. The `citations` array holds the source IDs selected for display. A citation links to a passage. Check the passage to verify the model's interpretation.
@@ -257,7 +259,32 @@ In lexical and hybrid retrieval, `ask` filters common English question words and
 
 To reduce unrelated context, `ask.min_lexical_ratio` drops partial keyword matches scoring below a fraction of the best raw BM25 score. The default `0.001` drops matches below 0.1% of the best score. Set it to `0` to retain weak matches or increase it up to `1` for stricter filtering. A configured reranker gets the full candidate pool. This setting leaves vector scores and manual `search` unchanged.
 
-With matches, `ask` makes a single non-streaming request to `/chat/completions`. It quotes each passage as untrusted text and places your full question last. When space permits, each passage has a file label, line range and any page or sheet information. The CLI resolves file labels to paths locally. Paths already in your question or document text are still sent. With no matches, `ask` skips chat and reports that it found no evidence.
+With matches, `ask` makes one non-streaming request to `/chat/completions` by default. It quotes each passage as untrusted text and places your full question last. When space permits, each passage has a file label, line range and any page or sheet information. The CLI resolves file labels to paths locally. Paths already in your question or document text are still sent. With no matches, `ask` skips chat and reports that it found no evidence.
+
+### Optional answer verification
+
+Use `--verify` to check a draft before displaying it. To enable the check by default, set `verify = true` in the existing `[ask]` section. You can override that setting with `--no-verify`. No reindexing is required.
+
+```sh
+rust-rag ask --verify "What approvals are required for an emergency release?"
+rust-rag --json ask --verify --citations always "Which exceptions apply?"
+rust-rag ask --no-verify "Who owns the catalog?"
+```
+
+Verification makes **one extra request to the same chat model and endpoint**. The reviewer sees the full question, the exact numbered passages used for generation and the draft before local paths are expanded. It checks claims, values, conditions and citations, then keeps the draft, replaces it with a corrected answer or reports insufficient evidence. The extra call adds latency and may increase billing. The model can still misinterpret a passage or repeat a mistake.
+
+Rust checks that each supporting quote occurs in the designated passage and that the review covers the final answer's recognized citations and file references. It displays only the final answer using your citation policy. When verification is enabled, `--json` also reports a `verification` field.
+
+| Value | Meaning |
+| --- | --- |
+| `supported` | The reviewer accepted the draft and supplied matching evidence. |
+| `corrected` | The reviewer provided a replacement answer and matching evidence. |
+| `insufficient` | The reviewer could not establish the answer. The CLI withholds the draft and returns a short message. |
+| `no_matches` | Retrieval found no passages. Both chat requests were skipped. |
+
+The review request uses OpenAI JSON mode by default. If your server rejects `response_format`, set `verify_json_mode = false` under `[ask]`. The reviewer must still return a valid JSON verdict. Run `rust-rag doctor --online` with `ask.verify = true` to exercise both calls with synthetic data.
+
+If the review fails, returns invalid evidence or exceeds the context window, `ask` exits with an error and withholds the draft. For an oversized review, try fewer excerpts with `-k` or ask for a shorter answer. The OpenCode [`rag_ask` tool](opencode/README.md#manual-tools) accepts a per-call `verify` boolean. Automatic context injection is independent of this setting.
 
 ### System certificates and proxies
 
@@ -396,6 +423,7 @@ With a single shared window, set only the top-level value. The `[embeddings]`, `
 | Native reranking | Sum the query count, document count and four framing tokens for each pair. Split the candidate list as needed. If one pair is too large, shorten only the scoring copy of that document. |
 | Chat reranking | Budget the serialized messages including scoring instructions and escaped JSON. Split batches or shorten the scoring copy as above. |
 | `ask` | Preserve the question and shorten instructions in small windows. Fit passages in rank order, keeping text around matching terms when possible. An oversized first passage leaves room for a second if both fit. Stop if no evidence fits. |
+| `ask --verify` | Account for both prompts when selecting passages. Reserve up to a third of the remaining window (at most 1,024 tokens) for the draft, then measure the complete review request again before sending. This reservation does not impose a generation limit. |
 | OpenCode | Recheck the assembled chat request after each tool round. Shrink or remove only the injected reference block. See [provider support](opencode/README.md#dynamic-context-budget). |
 
 Chat accounting includes eight extra tokens for framing. The server decides how many tokens it can generate in the remaining space. To leave more room for answers, reduce the optional RAG block ceiling or the number of excerpts. If an embedding input cannot fit on its own, reduce `chunking.size` and reindex. If a query cannot fit, shorten it.
@@ -484,7 +512,7 @@ The plugin also registers `rag_status`, `rag_search` and `rag_ask`. Set `RUST_RA
 
 ## Library and tests
 
-The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer`, `citations` and `sources`. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
+The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer`, `citations` and `sources`, plus `verification` when requested. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
 
 ```sh
 cargo fmt --all -- --check

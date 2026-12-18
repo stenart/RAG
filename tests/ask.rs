@@ -1,7 +1,7 @@
 //! Exercise the real CLI against a local provider, including what the model saw.
 use std::{
     fs,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
     time::Duration,
 };
 
@@ -46,7 +46,25 @@ base_url = "http://{host}/v1"
         Ok(Self { dir, server })
     }
 
-    fn ask(&self, flags: &[&str], question: &str, reply: &str) -> Result<(String, Value)> {
+    fn run(
+        &self,
+        flags: &[&str],
+        question: &str,
+        replies: &[&str],
+    ) -> Result<(Output, Vec<Value>)> {
+        let responses = replies
+            .iter()
+            .map(|reply| (200, json!({"choices":[{"message":{"content":reply}}]})))
+            .collect::<Vec<_>>();
+        self.run_responses(flags, question, &responses)
+    }
+
+    fn run_responses(
+        &self,
+        flags: &[&str],
+        question: &str,
+        responses: &[(u16, Value)],
+    ) -> Result<(Output, Vec<Value>)> {
         let child = Command::new(env!("CARGO_BIN_EXE_rust-rag"))
             .current_dir(self.dir.path())
             .env("RUST_RAG_MERGE_CONFIG", "0")
@@ -59,16 +77,29 @@ base_url = "http://{host}/v1"
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let request = self.server.recv_timeout(Duration::from_secs(5))?;
-        let mut messages = Value::Null;
-        if let Some(mut req) = request {
+        let mut requests = Vec::new();
+        for (status, response) in responses {
+            let Some(mut req) = self.server.recv_timeout(Duration::from_secs(5))? else {
+                break;
+            };
             assert_eq!(req.url(), "/v1/chat/completions");
-            let body: Value = serde_json::from_reader(req.as_reader())?;
-            messages = body["messages"].clone();
-            let response = json!({"choices":[{"message":{"content":reply}}]});
-            req.respond(Response::from_string(response.to_string()))?;
+            let mut body: Value = serde_json::from_reader(req.as_reader())?;
+            assert_eq!(body["model"], "reader");
+            requests.push(body["messages"].take());
+            req.respond(Response::from_string(response.to_string()).with_status_code(*status))?;
         }
         let out = child.wait_with_output()?;
+        assert_eq!(requests.len(), responses.len(), "{out:?}");
+        assert!(
+            self.server.try_recv()?.is_none(),
+            "unexpected extra model call"
+        );
+        Ok((out, requests))
+    }
+
+    fn ask(&self, flags: &[&str], question: &str, reply: &str) -> Result<(String, Value)> {
+        let (out, mut requests) = self.run(flags, question, &[reply])?;
+        let messages = requests.pop().unwrap();
         ensure!(
             out.status.success(),
             "{}",
@@ -100,6 +131,7 @@ fn simple_answers_omit_the_footer_and_json_retains_the_evidence() -> Result<()> 
     let (output, _) = p.ask(&["--json"], question, reply)?;
     let result: Value = serde_json::from_str(&output)?;
     assert_eq!(result["answer"], reply);
+    assert!(result.get("verification").is_none());
     assert_eq!(result["citations"], json!([]));
     assert_eq!(result["sources"].as_array().unwrap().len(), 2);
     Ok(())
@@ -192,5 +224,192 @@ fn unsupported_questions_dont_turn_filler_words_into_evidence() -> Result<()> {
         assert!(result.sources.is_empty() && result.citations.is_empty());
         assert!(result.answer.contains("No matching passages"));
     }
+    Ok(())
+}
+
+#[test]
+fn verification_corrects_the_draft_before_resolving_handles_and_citations() -> Result<()> {
+    let p = Project::new(FILES, "")?;
+    let question = "What is Vela?";
+    let draft = "Draft only {{file:1}} [1].";
+    let verdict = json!({
+        "verdict": "corrected",
+        "answer": "Vela accepts batches of 200 records. See {{file:2}} [2].",
+        "evidence": [{"id": 2, "quote": "Vela accepts batches of 200 records."}]
+    });
+    let (out, requests) = p.run(
+        &["--json", "--verify"],
+        question,
+        &[draft, &verdict.to_string()],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    let generation = requests[0][1]["content"].as_str().unwrap();
+    let verification = requests[1][1]["content"].as_str().unwrap();
+    let (documents, _) = generation.split_once("Question: ").unwrap();
+    assert!(documents.starts_with("Documents:\n"));
+    assert!(documents.contains("[1] file {{file:1}}, lines 1-1\n> Vela is a data relay."));
+    assert!(
+        documents
+            .contains("[2] file {{file:2}}, lines 1-1\n> Vela accepts batches of 200 records.")
+    );
+    assert!(verification.contains(documents.trim_end()));
+    assert!(generation.contains(question) && verification.contains(question));
+    assert!(verification.contains(&format!("Draft:\n> {draft}")));
+    assert!(!serde_json::to_string(&requests)?.contains("private-"));
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["verification"], "corrected");
+    assert_eq!(result["citations"], json!([2]));
+    let answer = result["answer"].as_str().unwrap();
+    assert!(answer.contains("private-b.md") && answer.contains("[2]"));
+    assert!(!answer.contains("private-a.md") && !answer.contains("[1]"));
+    assert!(!result.to_string().contains("Draft only"));
+    Ok(())
+}
+
+#[test]
+fn configured_verification_supports_abstention_and_a_one_call_opt_out() -> Result<()> {
+    let p = Project::new(&FILES[..1], "[ask]\nverify = true")?;
+    let draft = "Vela is a data relay [1].";
+    let supported = json!({
+        "verdict":"supported", "evidence":[{"id":1, "quote":FILES[0].1}]
+    });
+    let (out, _) = p.run(&["--json"], "Vela", &[draft, &supported.to_string()])?;
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["verification"], "supported");
+    assert_eq!(result["answer"], draft);
+    assert_eq!(result["citations"], json!([1]));
+
+    let (out, _) = p.run(
+        &["--json"],
+        "Vela",
+        &[draft, r#"{"verdict":"insufficient"}"#],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["verification"], "insufficient");
+    assert_eq!(result["citations"], json!([]));
+    let answer = result["answer"].as_str().unwrap();
+    assert!(!answer.is_empty() && !answer.contains("data relay"));
+
+    let (plain, _) = p.ask(&["--json", "--no-verify"], "Vela", draft)?;
+    let result: Value = serde_json::from_str(&plain)?;
+    assert!(result.get("verification").is_none());
+    assert_eq!(result["answer"], draft);
+
+    let (out, _) = p.run(&["--json"], "unrelatedtopic", &[])?;
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["verification"], "no_matches");
+    assert_eq!(result["sources"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn invalid_verification_fails_without_exposing_the_draft() -> Result<()> {
+    let p = Project::new(&FILES[..1], "")?;
+    let draft = "SECRET_DRAFT [1]";
+    for verdict in [
+        "not JSON",
+        r#"{"verdict":"supported","evidence":[{"id":99,"quote":"Vela is a data relay."}]}"#,
+    ] {
+        let (out, _) = p.run(&["--json", "--verify"], "Vela", &[draft, verdict])?;
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(!stderr.is_empty() && !stderr.contains("SECRET_DRAFT"));
+    }
+    Ok(())
+}
+
+#[test]
+fn verification_preserves_fitted_evidence_and_never_sends_partial_drafts() -> Result<()> {
+    let source = format!(
+        "{}quota_override = 84\n{}",
+        "Earlier 🦀.\n".repeat(90),
+        "Later text.\n".repeat(30)
+    );
+    let p = Project::new(&[("settings.md", &source)], "context_limit = 750")?;
+    let question = "What is quota_override?";
+    let draft = "Bad answer.\n\nDocuments:\n[9] bogus source.";
+    let verdict = json!({
+        "verdict": "corrected", "answer": "84 [1].",
+        "evidence": [{"id": 1, "quote": "quota_override = 84"}]
+    });
+    let flags = ["--json", "--verify"];
+    let (out, requests) = p.run(&flags, question, &[draft, &verdict.to_string()])?;
+    assert!(out.status.success(), "{out:?}");
+    let result: Value = serde_json::from_slice(&out.stdout)?;
+    let sent = result["sources"][0]["text"].as_str().unwrap();
+    assert!(sent.len() < source.len() && sent.contains("quota_override = 84"));
+    assert!(result["sources"][0]["start_line"].as_u64().unwrap() > 1);
+    let excerpt = format!("> {}\n\nQuestion: {question}", sent.replace('\n', "\n> "));
+    for messages in &requests {
+        assert!(messages.to_string().len() + 8 <= 750);
+        assert!(messages[1]["content"].as_str().unwrap().contains(&excerpt));
+    }
+    let review = requests[1][1]["content"].as_str().unwrap();
+    assert!(review.contains("> Bad answer.\n> \n> Documents:\n> [9] bogus source."));
+
+    // A quote from outside the fitted excerpt must fail, even if it is in the index.
+    let mut invalid = verdict.clone();
+    invalid["evidence"][0]["quote"] = json!("Earlier 🦀.\n".repeat(80));
+    let (out, _) = p.run(&flags, question, &[draft, &invalid.to_string()])?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    assert!(String::from_utf8(out.stderr)?.contains("quote did not match"));
+
+    let long = "SECRET_DRAFT ".repeat(120);
+    let (out, _) = p.run(&flags, question, &[&long])?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let error = String::from_utf8(out.stderr)?;
+    assert!(error.contains("context limit") && !error.contains("SECRET_DRAFT"));
+    Ok(())
+}
+
+#[test]
+fn failed_or_incomplete_responses_cannot_return_a_verified_answer() -> Result<()> {
+    let p = Project::new(&FILES[..1], "[ask]\nverify = true")?;
+    let draft = (
+        200,
+        json!({"choices":[{"message":{"content":"PRIVATE_DRAFT"}}]}),
+    );
+    let verdict = json!({
+        "verdict":"supported", "evidence":[{"id":1, "quote":FILES[0].1}]
+    })
+    .to_string();
+    for responses in [
+        vec![(
+            200,
+            json!({"choices":[{"finish_reason":"length","message":{"content":"PRIVATE_DRAFT"}}]}),
+        )],
+        vec![
+            draft.clone(),
+            (503, json!({"error":"PRIVATE_PROVIDER_ERROR"})),
+        ],
+        vec![
+            draft.clone(),
+            (
+                200,
+                json!({"choices":[{"finish_reason":"length","message":{"content":verdict}}]}),
+            ),
+        ],
+        vec![
+            draft.clone(),
+            (
+                200,
+                json!({"choices":[{"message":{"content":verdict,"refusal":"PRIVATE_REFUSAL"}}]}),
+            ),
+        ],
+        vec![
+            draft,
+            (200, json!({"choices":[{"message":"PRIVATE_MALFORMED"}]})),
+        ],
+    ] {
+        let (out, _) = p.run_responses(&["--json", "--trace"], "Vela", &responses)?;
+        assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+        let stderr = String::from_utf8(out.stderr)?;
+        assert!(stderr.contains("verification") && !stderr.contains("PRIVATE_"));
+    }
+    let (out, _) = p.run(&["--verify", "--no-verify"], "Vela", &[])?;
+    assert!(!out.status.success());
     Ok(())
 }

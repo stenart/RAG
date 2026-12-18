@@ -45,6 +45,11 @@ top_k = 5
 # auto lets the model omit citations for simple answers. Use always to show
 # sources on every grounded answer or never to hide them. JSON keeps the evidence.
 citations = "auto"
+# Optional second call to the chat model to check the draft and correct it
+# against the same passages. Override with ask --verify or ask --no-verify.
+verify = false
+# Set false if the endpoint rejects response_format. Review still requires JSON.
+verify_json_mode = true
 # Ignore very weak partial keyword matches. Set to 0 to keep all candidates.
 # This filter is skipped when the reranker is enabled.
 min_lexical_ratio = 0.001

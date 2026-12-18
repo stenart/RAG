@@ -101,6 +101,12 @@ enum Operation {
         /// Override ask.citations for this question.
         #[arg(long, value_enum)]
         citations: Option<rust_rag::CitationMode>,
+        /// Check and correct the draft in a second call to the chat model.
+        #[arg(long, conflicts_with = "no_verify")]
+        verify: bool,
+        /// Skip verification for this question even if ask.verify is enabled.
+        #[arg(long)]
+        no_verify: bool,
     },
     /// Show database statistics and check index settings.
     Status,
@@ -251,11 +257,18 @@ fn load(cli: &Cli) -> Result<Config> {
     }
     let mut cfg = selected.load()?;
     if let Operation::Ask {
-        citations: Some(mode),
+        citations,
+        verify,
+        no_verify,
         ..
     } = cli.command
     {
-        cfg.ask.citations = mode;
+        if let Some(mode) = citations {
+            cfg.ask.citations = mode;
+        }
+        if verify || no_verify {
+            cfg.ask.verify = verify;
+        }
     }
     let cwd = std::env::current_dir()?;
     if !cli.roots.is_empty() {

@@ -42,6 +42,8 @@ test("OpenCode retrieves before the first model call and supports explicit RAG t
   const tokenized: { model: string; text: string }[] = []
   const trace: string[] = []
   let grounded = false
+  let reviewed = false
+  const draft = "Unverified draft: penguin [1]"
   const server = createServer(async (req, res) => {
     let body = ""
     for await (const chunk of req) body += chunk
@@ -67,9 +69,17 @@ test("OpenCode retrieves before the first model call and supports explicit RAG t
       })) })
     }
     if (input.model === "reader") {
+      if (input.response_format?.type === "json_object") {
+        reviewed = body.includes(evidence) && body.includes(draft)
+        const content = JSON.stringify({
+          verdict: "corrected", answer: "Snow leopard [1]", evidence: [{ id: 1, quote: evidence }],
+        })
+        return reply({ choices: [{ message: { role: "assistant", content } }] })
+      }
       grounded = body.includes(evidence)
-      return reply({ choices: [{ message: { role: "assistant", content: "Snow leopard [1]" } }] })
+      return reply({ choices: [{ message: { role: "assistant", content: draft } }] })
     }
+    assert.ok(!body.includes(draft), "draft leaked to OpenCode's provider")
     trace.push("generate")
 
     // Inspect exactly what the OpenAI-compatible provider receives. Tool output
@@ -84,7 +94,8 @@ test("OpenCode retrieves before the first model call and supports explicit RAG t
     })
     const step = requests.length
     const name = commands[step - 1]
-    const args = name === "rag_search" || name === "rag_ask" ? { query: "mascot", top_k: 1 } : {}
+    const args = name === "rag_search" || name === "rag_ask"
+      ? { query: "mascot", top_k: 1, verify: name === "rag_ask" ? true : undefined } : {}
     const delta = name ? {
       tool_calls: [{ index: 0, id: `call_${step}`, type: "function", function: { name, arguments: JSON.stringify(args) } }],
     } : { content: "Done" }
@@ -252,5 +263,8 @@ database = "project.sqlite3"
   }
   assert.ok(calls[2].state.output.includes(evidence))
   assert.ok(grounded, "rag_ask did not send the retrieved guide to the user-configured reader model")
+  assert.ok(reviewed, "rag_ask did not check the draft with the same evidence")
+  assert.equal(JSON.parse(calls[3].state.output).verification, "corrected")
+  assert.ok(!calls[3].state.output.includes(draft))
   assert.match(calls[3].state.output, /Snow leopard/)
 })

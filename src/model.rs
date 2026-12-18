@@ -8,7 +8,7 @@ use crate::{
     Config, Hit,
     budget::Window,
     cache::Cache,
-    config::{Model, TokenizerSource},
+    config::{AskSettings, Model, TokenizerSource},
     http::Endpoint,
     tokenize::RemoteTokenizer,
 };
@@ -28,21 +28,6 @@ struct Embeddings {
 struct Embedding {
     index: usize,
     embedding: Vec<f32>,
-}
-
-#[derive(Deserialize)]
-struct Completion {
-    choices: Vec<Choice>,
-}
-
-#[derive(Deserialize)]
-struct Choice {
-    message: Message,
-}
-
-#[derive(Deserialize)]
-struct Message {
-    content: String,
 }
 
 impl Remote {
@@ -199,20 +184,54 @@ impl Remote {
     pub fn answer(
         &self,
         question: &str,
-        hits: &mut Vec<Hit>,
-        citations: crate::CitationMode,
-    ) -> Result<String> {
-        let messages = crate::answer::messages(&self.window, question, hits, citations)?;
-        let result: Completion = self.post(
-            "chat/completions",
-            json!({"model": self.endpoint.model, "messages": messages, "stream": false}),
-        )?;
-        result
-            .choices
-            .into_iter()
-            .next()
-            .map(|c| c.message.content)
+        mut hits: Vec<Hit>,
+        settings: &AskSettings,
+    ) -> Result<crate::Answer> {
+        let mode = settings.citations;
+        let prompts =
+            crate::answer::messages(&self.window, question, &mut hits, mode, settings.verify)?;
+        let draft = self.complete(prompts.draft, settings, false)?;
+        let Some(review) = prompts.review else {
+            return crate::answer::render(draft, hits, mode, None);
+        };
+        // Never expand local file handles or drop evidence between passes.
+        let messages = review.messages(&draft);
+        let reply = self
+            .complete(messages, settings, true)
+            .context("answer verification failed")?;
+        let result = crate::verify::resolve(&reply, draft, hits, mode)
+            .context("answer verification failed")?;
+        tracing::debug!(verdict = ?result.verification, "reviewed answer");
+        Ok(result)
+    }
+
+    fn complete(&self, messages: Value, settings: &AskSettings, review: bool) -> Result<String> {
+        let mut body = json!({"model": self.endpoint.model, "messages": messages, "stream": false});
+        if review && settings.verify_json_mode {
+            body["response_format"] = json!({"type": "json_object"});
+        }
+        // Inspect fields explicitly. Type errors from a provider-controlled
+        // response must never include message content in CLI diagnostics.
+        let result: Value = self.post("chat/completions", body)?;
+        let choice = result
+            .pointer("/choices/0")
+            .context("chat/completions returned no answer")?;
+        if settings.verify {
+            ensure!(
+                !matches!(
+                    choice["finish_reason"].as_str(),
+                    Some("length" | "content_filter" | "error")
+                ) && choice["message"]["refusal"]
+                    .as_str()
+                    .is_none_or(str::is_empty),
+                "answer verification requires a complete response. The model stopped early or declined"
+            );
+        }
+        choice
+            .pointer("/message/content")
+            .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
             .context("chat/completions returned no answer")
     }
 }

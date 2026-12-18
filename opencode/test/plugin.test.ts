@@ -20,7 +20,11 @@ else switch (argv.at(-1)) {
   case "fail": console.error("index missing"); process.exit(1)
   case "invalid": console.log("invalid JSON"); break
   case "oversized": console.log("a".repeat(1024 * 1024)); break
-  default: console.log(JSON.stringify({ cwd: process.cwd(), argv }))
+  default:
+    const call = { cwd: process.cwd(), argv }
+    const command = argv[argv.indexOf("--json") + 1]
+    const verification = argv.includes("--verify") ? "supported" : undefined
+    console.log(JSON.stringify(command === "ask" ? { answer: JSON.stringify(call), sources: [], verification } : call))
 }
 `, { mode: 0o700 })
 
@@ -52,6 +56,13 @@ test("registers three read tools and validates queries through the plugin SDK", 
   const { tools } = await setup(t)
   assert.deepEqual(Object.keys(tools).sort(), ["rag_ask", "rag_search", "rag_status"])
   const args = tool.schema.object(tools.rag_search.args)
+  assert.ok(!("verify" in tools.rag_search.args))
+  const ask = tool.schema.object(tools.rag_ask.args)
+  assert.deepEqual(ask.parse({ query: "needle" }), { query: "needle" })
+  for (const verify of [true, false]) {
+    assert.deepEqual(ask.parse({ query: "needle", verify }), { query: "needle", verify })
+  }
+  assert.ok(!ask.safeParse({ query: "needle", verify: "false" }).success)
   assert.ok(args.safeParse({ query: "needle" }).success)
   assert.ok(args.safeParse({ query: "needle".repeat(3000) }).success)
   assert.ok(!args.safeParse({ query: "   " }).success)
@@ -70,28 +81,58 @@ test("preserves arbitrary queries, project cwd, -- separator, and top-k defaults
   for (const [command, options, expected] of [
     ["status", {}, []],
     ["ask", { query }, ["--", query]],
+    ["ask", { query, verify: true, top_k: 2 }, ["--top-k", "2", "--verify", "--", query]],
+    ["ask", { query, verify: false }, ["--no-verify", "--", query]],
     ["search", { query, top_k: 5 }, ["--top-k", "5", "--", query]],
   ] as const) {
     const output = await tools[`rag_${command}`].execute(options, context)
-    assert.deepEqual(JSON.parse(String(output)), { cwd: directory, argv: [...flags, command, ...expected] })
+    const result = JSON.parse(String(output))
+    const call = command === "ask" ? JSON.parse(result.answer) : result
+    assert.deepEqual(call, { cwd: directory, argv: [...flags, command, ...expected] })
   }
 })
 
-test("rag_ask keeps cited IDs, omits uncited evidence and supports legacy replies", unix, async t => {
+async function mockAnswer(t: TestContext) {
   const { tools, context, directory } = await setup(t, true)
   // Echo the fixture from the final query argument as the CLI response.
   await writeFile(join(directory, "mock CLI"), "#!/usr/bin/env node\nconsole.log(process.argv.at(-1))\n")
-  const invoke = async (reply: object, command = "rag_ask") =>
-    JSON.parse(String(await tools[command].execute({ query: JSON.stringify(reply) }, context)))
+  const invoke = async (reply: object, command = "rag_ask", verify?: boolean) =>
+    JSON.parse(String(await tools[command].execute({ query: JSON.stringify(reply), verify }, context)))
   const sources = [{ id: 1, text: "Other evidence" }, { id: 2, text: "The region is Helsinki." }]
   const cited = { answer: "Helsinki [2]", sources, citations: [2] }
+  return { invoke, sources, cited }
+}
+
+test("rag_ask keeps cited IDs, omits uncited evidence and supports legacy replies", unix, async t => {
+  const { invoke, sources, cited } = await mockAnswer(t)
   assert.deepEqual(await invoke(cited), { ...cited, sources: [sources[1]] })
   const concise = { answer: "Helsinki", sources, citations: [] }
   assert.deepEqual(await invoke(concise), { ...concise, sources: [] })
   const legacy = { answer: "Helsinki", sources }
   assert.deepEqual(await invoke(legacy), legacy)
+  await assert.rejects(invoke(legacy, "rag_ask", true), /Invalid verification status/)
+  await assert.rejects(invoke(cited, "rag_ask", true), /Invalid verification status/)
   assert.deepEqual(await invoke(cited, "rag_search"), cited)
   await assert.rejects(invoke({ ...cited, citations: ["2"] }), /Invalid citation data/)
+})
+
+test("rag_ask exposes only the final answer, cited sources and known verification statuses", unix, async t => {
+  const { invoke, sources, cited } = await mockAnswer(t)
+  const privateFields = { draft: "private draft", verifier: "private response" }
+  for (const verification of ["supported", "corrected"]) {
+    const result = await invoke({ ...cited, verification, ...privateFields })
+    assert.deepEqual(result, { ...cited, sources: [sources[1]], verification })
+  }
+  for (const verification of ["insufficient", "no_matches"]) {
+    const result = { answer: "No evidence", sources: [], citations: [], verification }
+    assert.deepEqual(await invoke({ ...result, ...privateFields }), result)
+  }
+  for (const verification of ["private reply", privateFields]) {
+    await assert.rejects(invoke({ ...cited, verification }), { message: "Invalid verification status from rust-rag ask." })
+  }
+  await assert.rejects(invoke(privateFields), { message: "Invalid answer from rust-rag ask." })
+  const legacy = { answer: "Helsinki", sources }
+  assert.deepEqual(await invoke({ ...legacy, ...privateFields }), legacy)
 })
 
 test("opt-in indexing resolves config in a non-Git project", unix, async (t) => {
