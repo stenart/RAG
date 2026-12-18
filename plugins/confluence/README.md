@@ -1,47 +1,60 @@
-# Confluence Data Center connector
+# Confluence Data Center 10
 
-See the [setup guide](../../README.md#confluence-data-center-10) for installation, PAT storage, configuration and the security implications of an offline page index. The CLI embeds the committed `confluence.wasm` when built with `--features confluence`. Ordinary CLI builds need neither the guest toolchain nor a running service.
+The Confluence source indexes current pages in selected spaces and can also index PDF, DOCX and XLSX attachments. Enable it with a CLI built using `--features plugins`. The older `--features confluence` flag remains an alias. See [source configuration and permissions](../../docs/plugins.md) for credential registration and approval.
 
-## What runs where
+## Configure the source
 
-The [WIT contract](wit/world.wit) separates two Rust components.
-
-* The [connector](connector/src/lib.rs) builds relative REST requests and parses the on-premises Data Center 10 JSON format. It reads current page metadata via `GET rest/api/content` with `spaceKey`, `type=page`, `status=current`, `expand=version,space`, `start` and `limit`. It uses the next link only as a continuation signal. New or changed pages use `GET rest/api/content/{id}?expand=version,space,body.storage`.
-* The [renderer](renderer/src/lib.rs) turns storage XHTML into searchable text. It handles namespaced markup, lists, tables, links, code blocks, CDATA and entities. It never follows links or executes macros.
-
-The [build program](compose.rs) componentizes each module with `wit-component` and uses the WAC library's `wac_graph::plug` to connect the renderer to the connector. It checks that the result has no imports and exports only `rust-rag:confluence/connector@1.0.0`.
-
-The [Rust host](../../src/confluence.rs) instantiates the result with Wasmtime and an empty linker. The component has no WASI, filesystem, environment or network access. The host validates routes and query parameters, pins requests to the configured site and context path, supplies the bearer token and rejects redirects. The guest sees the JSON responses. Only use trusted components.
-
-Each refresh lists the configured spaces, checks page IDs, versions, spaces and titles and compares them with the stored snapshot. A change to the plugin bytes also invalidates page digests. A page that changes between the list and body requests aborts the transaction. Retry the refresh to get a consistent version. A successful refresh prunes missing pages. The local index does not enforce live Confluence permissions.
-
-## Limits
-
-| Setting or resource | Default | Range or behavior |
-| --- | --- | --- |
-| `confluence.page_size` | 50 | 1–200 entries per request |
-| `confluence.max_pages` | 10,000 | 1–1,000,000 across all spaces. Exceeding it aborts the sync. |
-| HTTP response, rendered text or external component | 8 MiB each | Reduce the page size for large listings. Individual oversized pages fail the refresh. |
-| Wasmtime | 128 MiB per linear memory | Guest execution also has fuel, table and instance limits. |
-
-## Rebuild and test
-
-From the repository root with a current stable Rust toolchain, run
-
-```sh
-rustup target add wasm32-unknown-unknown
-cargo test --locked --manifest-path plugins/confluence/Cargo.toml --workspace
-cargo run --locked --manifest-path plugins/confluence/Cargo.toml
-cargo test --locked --features confluence --test confluence
-```
-
-The third command replaces `plugins/confluence/confluence.wasm`. The workspace has its own lockfile. No separate WAC executable or WASI SDK is required. Commit the rebuilt component with any guest changes. Rebuild the CLI to update the embedded copy. The integration tests exercise the real Wasmtime component against a local HTTP server with synthetic responses and a test PAT.
-
-To try a separately built component, add both fields to the existing `[confluence]` section. The path resolves relative to the TOML file that declares it. Replace the placeholder with the 64 hexadecimal digits from `sha256sum` or PowerShell's `Get-FileHash -Algorithm SHA256` on a trusted build.
+Use the final site URL with its context path, omitting `/rest/api`. Enter space keys. Keep local roots to search both sources, or set `roots = []` under `[paths]` for remote sources only.
 
 ```toml
-component = "plugins/confluence/confluence.wasm"
-component_sha256 = "<SHA-256 of the reviewed component>"
+[plugins.company-wiki]
+enabled = true
+plugin = "confluence"
+base_url = "https://wiki.example.org/confluence"
+spaces = ["ENG", "OPS"]
+page_size = 50
+max_pages = 10000
+interval_seconds = 1800
+credentials.pat.keyring = "company-wiki"
+
+[plugins.company-wiki.attachments]
+enabled = true
+extensions = ["pdf", "docx", "xlsx"]
+max_bytes = 16777216
+max_attachments = 10000
+
+[plugins.company-wiki.retry]
+max_retries = 3
+initial_delay_seconds = 2
+max_delay_seconds = 30
 ```
 
-After updating a project configuration, review and grant trust again. The host verifies the exact bytes before compiling an external component or reading the PAT. Omit both fields to use the embedded component.
+Attachments default to disabled. The other attachment and retry values shown are the defaults. For environment-based authentication replace `credentials.pat.keyring` with `credentials.pat.env = "RUST_RAG_CONFLUENCE_PAT"` and supply the variable to the indexing process. Keep the PAT out of TOML, logs and command arguments.
+
+For an automatically discovered project, review the active files and run `rust-rag trust grant` first. For the keyring example, review and approve the instance, then enter the personal access token at the hidden prompt.
+
+```sh
+rust-rag plugins inspect company-wiki
+rust-rag plugins approve company-wiki
+rust-rag credential set company-wiki.pat
+rust-rag index
+rust-rag status --files
+```
+
+Use a token for an account with read access to the intended pages and files. Only an actual refresh contacts the wiki. Repeat `rust-rag index` for incremental synchronization or run [scheduled indexing](../../docs/watch.md). The example polls this source every 30 minutes. Keep the index, checkpoints and exported snapshots private. Querying the offline copy does not check live page permissions. Review where excerpts can be sent by configured model providers and OpenCode.
+
+The existing `[confluence]` configuration maps to an instance named `confluence`. Use `[confluence.attachments]` and `[confluence.retry]` in that configuration. Approve with `rust-rag plugins approve confluence`. A custom component built for the former Confluence-specific interface must be rebuilt against the [shared source interface](../wit/world.wit).
+
+## How a refresh works
+
+* **Pages.** The guest lists current pages with `GET rest/api/content`, using the space key, pagination and expanded version and space fields. It treats next links as continuation signals only. For new or changed pages, it fetches `rest/api/content/{id}?expand=version,space,body.storage`. The WAC-linked renderer converts storage XHTML, including code blocks, lists, tables and entities, to text without executing macros.
+* **Attachments.** When enabled, the guest independently pages through `rest/api/content/search` with a Confluence Query Language filter for attachments in each configured space. It joins them to the permitted parent pages already listed. A new attachment can be found even if the page version stayed the same. Files on blog posts and pages outside the inventory are excluded. The extension filter is case-insensitive.
+* **Incremental reads.** Each attachment has its own content ID and version. Unchanged descriptors reuse indexed chunks. A changed attachment gets a metadata check by ID before download. The guest verifies its identity and parent, then requests `download/attachments/{parent-id}/{filename}?version={version}` using an encoded filename. It constructs this path locally, ignoring arbitrary links in API responses. Citations link to the parent attachments view and carry the parent title, filename, version and document location.
+* **Extraction.** The host passes raw attachment bytes to the existing document readers. Scanned PDFs require OCR beforehand. Password-protected documents requiring a password are unsupported. Excel formulas require cached results. Oversized files and failed extractions are reported and skipped. A previously skipped revision can be retried with `rust-rag index --rebuild`.
+* **Retries.** A version or title change between listing and retrieval triggers a bounded retry for that item. The plugin requires confirmation of the newer descriptor before returning content. A lagging replica cannot lower the expected version. A mismatched attachment byte count also prompts a retry. Unexpected IDs or parent changes abort the refresh. If a listing fails or retries run out, the last published index remains available. A successful refresh prunes missing items.
+
+## Limits and network policy
+
+`page_size` accepts 1–200 entries. `max_pages` and `max_attachments` each accept 1–1,000,000 across all selected spaces. Exceeding an inventory cap aborts the refresh. `attachments.max_bytes` is per file and can be set up to 64 MiB. The ordinary HTTP response limit is 8 MiB. Reduce the page size if listings exceed that limit.
+
+The [manifest](manifest.toml) declares the REST routes and bearer token slot. The [host](../../src/runtime.rs) enforces the approved site URL and context path, applies TLS trust and proxy settings and supplies the token. Redirects fail. The component receives the responses without access to the token, filesystem or raw network sockets. See [building and testing source plugins](../README.md#build-and-test) for the WAC build and integration tests.

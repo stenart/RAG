@@ -18,6 +18,8 @@ pub struct Config {
     pub network: Network,
     pub files: Files,
     pub confluence: Confluence,
+    pub plugins: std::collections::BTreeMap<String, crate::plugins::Instance>,
+    pub watch: crate::watch::Settings,
     pub chunking: Chunking,
     pub retrieval: Retrieval,
     pub ask: AskSettings,
@@ -33,6 +35,8 @@ pub struct Config {
     pub embedding_batch_size: usize,
     #[serde(skip)]
     pub(crate) sources: Vec<PathBuf>,
+    #[serde(skip)]
+    pub(crate) selected: Option<PathBuf>,
 }
 
 /// Shared HTTP policy for Rust requests, including remote tokenization.
@@ -76,6 +80,8 @@ fn valid_url(url: &Url) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct Paths {
     pub roots: Vec<PathBuf>,
+    /// Common base for portable local file keys. Resolve it in the declaring TOML.
+    pub relative_root: Option<PathBuf>,
     pub database: PathBuf,
     pub tokenizer: Option<PathBuf>,
 }
@@ -106,6 +112,8 @@ pub struct Confluence {
     pub component_sha256: Option<String>,
     pub page_size: u32,
     pub max_pages: usize,
+    pub attachments: crate::plugins::Attachments,
+    pub retry: crate::plugins::Retry,
 }
 
 impl Default for Confluence {
@@ -120,6 +128,8 @@ impl Default for Confluence {
             component_sha256: None,
             page_size: 50,
             max_pages: 10_000,
+            attachments: Default::default(),
+            retry: Default::default(),
         }
     }
 }
@@ -142,7 +152,7 @@ impl Confluence {
             return Ok(());
         }
         ensure!(
-            cfg!(feature = "confluence"),
+            cfg!(feature = "plugins"),
             "Confluence is enabled. Build rust-rag with --features confluence to use this source"
         );
         ensure!(
@@ -310,7 +320,7 @@ impl Model {
         Ok(url)
     }
 
-    fn validate(&self, section: &str) -> Result<()> {
+    pub(crate) fn validate(&self, section: &str) -> Result<()> {
         ensure!(
             self.api_key_env.is_none() || self.api_key_keyring.is_none(),
             "choose only one of {section}.api_key_env and {section}.api_key_keyring"
@@ -400,6 +410,8 @@ impl Default for Config {
             network: Network::default(),
             files: Files::default(),
             confluence: Confluence::default(),
+            plugins: Default::default(),
+            watch: Default::default(),
             chunking: Chunking::default(),
             retrieval: Retrieval::default(),
             ask: AskSettings::default(),
@@ -414,6 +426,7 @@ impl Default for Config {
             timeout_seconds: 90,
             embedding_batch_size: 16,
             sources: Vec::new(),
+            selected: None,
         }
     }
 }
@@ -422,6 +435,7 @@ impl Default for Paths {
     fn default() -> Self {
         Self {
             roots: vec![".".into()],
+            relative_root: None,
             database: ".rust-rag/index.sqlite3".into(),
             tokenizer: None,
         }
@@ -537,6 +551,31 @@ impl Config {
             if sources.len() > 1 {
                 Self::decode(table.clone(), &source.file)?;
             }
+            // Credentials and manifest paths belong to the plugin layer
+            // which supplied them. Never forward a PAT to a new endpoint.
+            if let Some(instances) = table.get("plugins").and_then(toml::Value::as_table) {
+                for (id, value) in instances {
+                    if let Some(lower) = merged
+                        .get_mut("plugins")
+                        .and_then(|p| p.get_mut(id))
+                        .and_then(toml::Value::as_table_mut)
+                    {
+                        if ["plugin", "manifest", "base_url", "repository"]
+                            .iter()
+                            .any(|key| value.get(*key).is_some_and(|v| Some(v) != lower.get(*key)))
+                        {
+                            lower.remove("credentials");
+                        } else if let Some(slots) =
+                            value.get("credentials").and_then(toml::Value::as_table)
+                            && let Some(inherited) = lower
+                                .get_mut("credentials")
+                                .and_then(toml::Value::as_table_mut)
+                        {
+                            inherited.retain(|k, _| !slots.contains_key(k));
+                        }
+                    }
+                }
+            }
             overlay(&mut merged, &table);
             tables.push((source, table));
         }
@@ -560,6 +599,7 @@ impl Config {
         }
         resolve(&mut cfg.paths.database, "paths", "database")?;
         for (entry, section, key) in [
+            (&mut cfg.paths.relative_root, "paths", "relative_root"),
             (&mut cfg.cache.path, "cache", "path"),
             (&mut cfg.confluence.component, "confluence", "component"),
             (&mut cfg.paths.tokenizer, "paths", "tokenizer"),
@@ -576,7 +616,29 @@ impl Config {
                 resolve(path, section, key)?;
             }
         }
+        for (name, plugin) in &mut cfg.plugins {
+            if let Some(path) = &mut plugin.manifest {
+                let file = tables
+                    .iter()
+                    .rev()
+                    .find(|(_, t)| {
+                        t.get("plugins")
+                            .and_then(|p| p.get(name))
+                            .and_then(|v| v.get("manifest"))
+                            .is_some()
+                    })
+                    .context("missing manifest layer")?
+                    .0;
+                ensure!(!path.as_os_str().is_empty(), "empty plugin manifest path");
+                *path = file
+                    .file
+                    .parent()
+                    .context("missing configuration directory")?
+                    .join(&*path);
+            }
+        }
         cfg.sources = sources.iter().map(|s| s.file.clone()).collect();
+        cfg.selected = Some(primary.selected.clone());
         cfg.validate()?;
         Ok(cfg)
     }
@@ -593,10 +655,14 @@ impl Config {
         self.deduplication.validate()?;
         self.cache.validate(&self.paths.database)?;
         self.confluence.validate()?;
+        self.watch.validate()?;
+        crate::plugins::validate(self)?;
         crate::scan::exclusions(self)?;
         ensure!(
-            !self.paths.roots.is_empty() || self.confluence.enabled,
-            "paths.roots must include a file or directory unless Confluence is enabled"
+            !self.paths.roots.is_empty()
+                || self.confluence.enabled
+                || self.plugins.values().any(|p| p.enabled),
+            "paths.roots must include a file or directory unless a source plugin is enabled"
         );
         ensure!(
             self.files.max_bytes > 0 && self.files.max_bytes < u64::MAX,
@@ -693,7 +759,7 @@ impl Config {
         let digest = tokenizer.map(|bytes| blake3::hash(bytes).to_hex().to_string());
         let bytes = serde_json::to_vec(&(
             1,
-            &self.paths.roots,
+            crate::portable::signature_roots(self)?,
             &self.files,
             &self.chunking,
             digest,
@@ -706,17 +772,8 @@ impl Config {
         if !self.files.respect_ignore_files {
             hash.update(b"no-ignore-files");
         }
-        let wiki = &self.confluence;
-        if wiki.enabled {
-            hash.update(&serde_json::to_vec(&(
-                "confluence",
-                wiki.base_url.trim_end_matches('/'),
-                &wiki.spaces,
-                &wiki.api_key_env,
-                &wiki.api_key_keyring,
-                &wiki.component,
-                &wiki.component_sha256,
-            ))?);
+        if self.confluence.enabled || self.plugins.values().any(|p| p.enabled) {
+            hash.update(crate::plugins::signature(self)?.as_bytes());
         }
         Ok(hash.finalize().to_hex().to_string())
     }

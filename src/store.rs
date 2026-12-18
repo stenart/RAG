@@ -4,10 +4,19 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APP_ID: i32 = 0x52414731;
+// Keep snapshots readable with the same query schema, but impossible to open
+// for indexing, including from earlier CLI versions that know only APP_ID.
+pub(crate) const SNAPSHOT_ID: i32 = 0x52414753;
 
 pub(crate) struct Metadata {
     pub signature: String,
     pub dimension: Option<usize>,
+    pub snapshot: bool,
+}
+
+pub(crate) fn is_snapshot(db: &Connection) -> Result<bool> {
+    let id: i32 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    Ok(id == SNAPSHOT_ID)
 }
 
 pub(crate) fn open(path: &Path, write: bool) -> Result<Connection> {
@@ -41,6 +50,9 @@ pub(crate) fn open(path: &Path, write: bool) -> Result<Connection> {
         );
         tx.execute_batch(include_str!("schema.sql"))?;
         tx.commit()?;
+    } else if id == SNAPSHOT_ID {
+        ensure!(!write, "cannot index a read-only snapshot");
+        db.pragma_update(None, "trusted_schema", false)?;
     } else {
         ensure!(
             id == APP_ID,
@@ -61,6 +73,7 @@ pub(crate) fn open(path: &Path, write: bool) -> Result<Connection> {
 }
 
 pub(crate) fn metadata(db: &Connection) -> Result<Option<Metadata>> {
+    let snapshot = is_snapshot(db)?;
     Ok(db
         .query_row(
             "SELECT signature, dimension FROM metadata WHERE id = 1",
@@ -69,6 +82,7 @@ pub(crate) fn metadata(db: &Connection) -> Result<Option<Metadata>> {
                 Ok(Metadata {
                     signature: r.get(0)?,
                     dimension: r.get(1)?,
+                    snapshot,
                 })
             },
         )

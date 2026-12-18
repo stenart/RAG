@@ -91,6 +91,17 @@ impl Remote {
     /// Return L2-normalized vectors in input order, including for servers that
     /// return batch items out of order.
     pub fn embed(&self, inputs: &[&str], dimension: &mut Option<usize>) -> Result<Vec<Vec<f32>>> {
+        self.embed_observed(inputs, dimension, |_, _| Ok(()))
+    }
+
+    /// Persist a validated provider response before requesting the next part of
+    /// a batch split to fit a token window. The optional model cache is separate.
+    pub(crate) fn embed_observed(
+        &self,
+        inputs: &[&str],
+        dimension: &mut Option<usize>,
+        mut received: impl FnMut(&[usize], &[Vec<f32>]) -> Result<()>,
+    ) -> Result<Vec<Vec<f32>>> {
         self.window.start_batch();
         let costs = inputs
             .iter()
@@ -140,6 +151,7 @@ impl Remote {
             let batch = &missing[first..end];
             let texts: Vec<_> = batch.iter().map(|&i| inputs[i]).collect();
             let values = self.embed_batch(&texts, dimension)?;
+            received(batch, &values)?;
             if let Some(cache) = &self.cache {
                 cache.save_embeddings(&texts, &values)?;
             }

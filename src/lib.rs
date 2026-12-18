@@ -12,9 +12,9 @@
 mod answer;
 mod budget;
 pub mod cache;
+pub mod checkpoint;
 mod chunk;
 pub mod config;
-mod confluence;
 pub mod credentials;
 pub mod diagnostics;
 pub mod discovery;
@@ -26,15 +26,22 @@ mod incremental;
 mod index;
 mod injection;
 mod model;
+pub mod plugins;
+mod portable;
 mod progress;
 pub mod relevance;
 mod rerank;
+#[cfg(feature = "plugins")]
+mod runtime;
 mod scan;
 mod search;
 mod store;
 mod tokenize;
 pub mod trust;
 mod verify;
+pub mod watch;
+#[cfg(feature = "plugins")]
+mod wiki_git;
 
 use std::path::{Path, PathBuf};
 
@@ -73,7 +80,7 @@ pub struct Answer {
 /// One indexed document, including files with no extractable chunks.
 #[derive(Debug, Serialize)]
 pub struct IndexedSource {
-    /// Local path or remote document URL, exactly as stored in the index.
+    /// Local path or remote document URL, expanded under the configured relative root when available.
     pub path: String,
     pub chunks: usize,
 }
@@ -90,6 +97,10 @@ pub struct Status {
     /// Source paths are private by default. Request them with `status_with_files(true)`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sources: Option<Vec<IndexedSource>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<checkpoint::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<watch::Status>,
 }
 
 /// A blocking client. Each operation opens its own SQLite snapshot.
@@ -142,6 +153,21 @@ impl Rag {
         self.status_with_files(false)
     }
 
+    /// Continue a previous manual refresh, keeping only work still valid for this corpus.
+    pub fn resume_index(
+        &self,
+        skip_errors: bool,
+        mut notify: impl FnMut(IndexProgress<'_>),
+    ) -> Result<IndexReport> {
+        index::resume(&self.config, skip_errors, &mut notify)
+    }
+
+    /// Publish a standalone read-only copy of the last complete index.
+    /// Local sources must have been indexed with `paths.relative_root`.
+    pub fn snapshot(&self, dest: &Path) -> Result<()> {
+        portable::snapshot(&self.config, dest)
+    }
+
     /// Optionally list sources and counts from the same committed snapshot.
     /// Reads only the index, without rescanning or fetching documents.
     pub fn status_with_files(&self, include_files: bool) -> Result<Status> {
@@ -154,6 +180,8 @@ impl Rag {
             chunks: 0,
             dimension: None,
             sources: include_files.then(Vec::new),
+            checkpoint: checkpoint::status(&self.config).unwrap_or_default(),
+            watch: watch::status(&self.config).unwrap_or_default(),
         };
         if status.database.try_exists()? {
             let mut db = store::open(&status.database, false)?;
@@ -161,10 +189,11 @@ impl Rag {
             if let Some(meta) = store::metadata(&tx)? {
                 status.indexed = true;
                 status.dimension = meta.dimension;
-                status.settings_match = meta.signature
-                    == self
-                        .config
-                        .signature(self.config.tokenizer_bytes()?.as_deref())?;
+                status.settings_match = portable::compatible(
+                    &self.config,
+                    &meta,
+                    self.config.tokenizer_bytes()?.as_deref(),
+                )?;
                 if let Some(sources) = &mut status.sources {
                     let mut stmt = tx.prepare(
                         "SELECT f.path, (SELECT count(*) FROM chunks c WHERE c.file_id = f.id)
@@ -174,7 +203,7 @@ impl Rag {
                     while let Some(row) = rows.next()? {
                         let chunks = row.get(1)?;
                         sources.push(IndexedSource {
-                            path: row.get(0)?,
+                            path: portable::expand(&self.config, row.get(0)?, meta.snapshot)?,
                             chunks,
                         });
                         status.chunks += chunks;

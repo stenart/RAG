@@ -9,8 +9,10 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-percent-encoding = "2"
-serde_json = "1"
+percent-encoding.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+source-sdk.workspace = true
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wit-bindgen.workspace = true

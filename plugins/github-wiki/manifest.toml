@@ -1,0 +1,12 @@
+id = "github-wiki"
+version = "1.0.0"
+interface = "rust-rag:source@1.0.0"
+component = "github-wiki.wasm"
+component_sha256 = "3979014b874b07ad62e24bc1341ff43bcbec5858cadf4b86f317b581d2743271"
+
+[credentials.pat]
+required = false
+scheme = "basic"
+
+[permissions]
+git = true

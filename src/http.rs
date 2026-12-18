@@ -20,6 +20,7 @@ use crate::{Config, config::Model, credentials};
 #[derive(Debug)]
 pub(crate) struct StatusError {
     pub status: reqwest::StatusCode,
+    pub retry_after: Option<u64>,
     route: String,
     model: String,
 }
@@ -123,6 +124,7 @@ impl Endpoint {
         };
         let started = Instant::now();
         tracing::debug!(section = %self.section, operation, "sending model request");
+        crate::watch::check_cancelled()?;
         let response = req.send();
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match &response {
@@ -139,6 +141,7 @@ impl Endpoint {
         if !response.status().is_success() {
             return Err(StatusError {
                 status: response.status(),
+                retry_after: crate::watch::retry_after(response.headers()),
                 route: route.to_owned(),
                 model: self.model.clone(),
             }

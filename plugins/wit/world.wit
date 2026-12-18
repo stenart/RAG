@@ -1,0 +1,44 @@
+package rust-rag:source@1.0.0;
+
+// Guests request named capabilities. No secrets cross this interface.
+interface host {
+    record response {
+        status: u16,
+        body: list<u8>,
+    }
+    http: func(method: string, path: string, credential: string, body: list<u8>) -> result<response, string>;
+    git-list: func() -> result<string, string>;
+    git-read: func(path: string, revision: string) -> result<list<u8>, string>;
+}
+
+interface source {
+    // When stale is true the item is a replacement descriptor. No payload
+    // should be indexed until a follow-up fetch confirms the revision.
+    record document {
+        item: string,
+        body: list<u8>,
+        stale: bool,
+    }
+    enumerate: func(settings: string, cursor: string) -> result<string, string>;
+    fetch: func(settings: string, item: string) -> result<document, string>;
+}
+
+world plugin {
+    import host;
+    export source;
+}
+
+// Internal WAC link for the bundled Confluence component.
+interface renderer {
+    render: func(storage: string) -> result<string, string>;
+}
+
+world renderer-component {
+    export renderer;
+}
+
+world connector-component {
+    import host;
+    import renderer;
+    export source;
+}

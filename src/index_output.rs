@@ -93,6 +93,12 @@ fn human(p: IndexProgress<'_>) -> String {
         "{stage} · {}% · {}/{} {files} · {} {chunks} written · {} {errors} · elapsed {elapsed}",
         p.percent, p.completed, p.total, p.chunks, p.errors
     );
+    if p.recovered > 0 || p.recovered_vectors > 0 {
+        line.push_str(&format!(
+            " · recovered {} documents, {} embeddings",
+            p.recovered, p.recovered_vectors
+        ));
+    }
     if !matches!(p.stage, IndexStage::Done | IndexStage::Failed) {
         line.push_str(" · ETA ");
         line.push_str(

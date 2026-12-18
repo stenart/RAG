@@ -187,11 +187,15 @@ fn check_index(
         );
         return Ok(None);
     };
-    if meta.signature != cfg.signature(bytes.as_deref())? {
+    if !crate::portable::compatible(cfg, &meta, bytes.as_deref())? {
         report.add(
             "index.settings",
             Error,
-            "Index settings changed. Run rust-rag index.",
+            if meta.snapshot {
+                "Snapshot embedding model mismatch. Check embeddings settings or use lexical retrieval."
+            } else {
+                "Index settings changed. Run rust-rag index."
+            },
         );
         return Ok(None);
     }
@@ -334,7 +338,7 @@ pub fn index_error(error: &anyhow::Error) -> String {
     } else if error.is::<std::str::Utf8Error>() {
         "A document is not valid UTF-8. Check the configured extensions."
     } else {
-        "Index failed. Run rust-rag index in a terminal for the full diagnostic."
+        "Index failed. Check rust-rag status and run rust-rag index --resume if available."
     }
     .into()
 }
@@ -383,44 +387,63 @@ pub fn doctor(mut cfg: Config, online: bool) -> Report {
             );
         }
     }
-    #[cfg(feature = "confluence")]
-    if cfg.confluence.enabled {
-        let auth = cfg.confluence.credentials();
-        if crate::confluence::component_bytes(&cfg).is_err() {
+    if let Ok(instances) = crate::plugins::instances(&cfg) {
+        for (i, name) in instances.keys().enumerate() {
+            let (level, message) = match crate::plugins::authorize(&cfg, name) {
+                Ok(_) => (
+                    Pass,
+                    "Plugin permissions approved. Only indexing contacts the source.",
+                ),
+                Err(_) => (
+                    Warn,
+                    "Review the component and permissions with rust-rag plugins list and approve the instance before indexing.",
+                ),
+            };
+            report.add(format!("plugins[{i}]"), level, message);
+        }
+    }
+    match crate::checkpoint::status(&cfg) {
+        Ok(Some(state)) => {
+            let next = if state.resumable {
+                "Run rust-rag index --resume to continue."
+            } else {
+                "Settings changed. Run rust-rag index for a fresh scan."
+            };
             report.add(
-                "confluence.component",
-                Error,
-                "Check confluence.component and its configured SHA-256 digest.",
-            );
-        } else {
-            report.add(
-                "confluence.component",
-                Pass,
+                "index.checkpoint",
+                Warn,
                 format!(
-                    "Wasmtime connector configured for {} spaces. Only index contacts Confluence.",
-                    cfg.confluence.spaces.len()
+                    "Saved {} documents and {} embedding batches. {next}",
+                    state.completed, state.batches
                 ),
             );
         }
-        if auth.api_key_keyring.is_some() {
-            report.add("confluence.credential", Pass, "OS password store configured. Run rust-rag credential check confluence to check access.");
-        } else if auth
-            .endpoint_url("confluence")
-            .and_then(|url| credentials::resolve(&auth, "confluence", &url))
-            .is_ok()
-        {
+        Err(_) => report.add(
+            "index.checkpoint",
+            Warn,
+            "Cannot read private indexing checkpoint.",
+        ),
+        _ => {}
+    }
+    match crate::watch::status(&cfg) {
+        Ok(Some(state)) => {
+            let failures = state.sources.values().filter(|s| s.error.is_some()).count();
+            let level = if !state.running || state.paused || failures > 0 {
+                Warn
+            } else {
+                Pass
+            };
             report.add(
-                "confluence.credential",
-                Pass,
-                "Personal access token available in the environment.",
-            );
-        } else {
-            report.add(
-                "confluence.credential",
-                Error,
-                "Check confluence.api_key_env and set the personal access token.",
+                "watch",
+                level,
+                format!(
+                    "Running {}, paused {}, sources with errors {}. See rust-rag status.",
+                    state.running, state.paused, failures
+                ),
             );
         }
+        Err(_) => report.add("watch", Warn, "Cannot read watch health."),
+        _ => {}
     }
     for (i, root) in cfg.paths.roots.iter().enumerate() {
         let name = format!("paths.roots[{i}]");

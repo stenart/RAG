@@ -12,7 +12,7 @@ use crate::{Config, discovery};
 
 /// The file and bytes used to authorize a config are also used to parse it.
 pub(crate) struct Source {
-    selected: PathBuf,
+    pub(crate) selected: PathBuf,
     pub(crate) file: PathBuf,
     pub(crate) raw: String,
 }

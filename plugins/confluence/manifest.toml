@@ -1,0 +1,42 @@
+id = "confluence"
+version = "1.0.0"
+interface = "rust-rag:source@1.0.0"
+component = "confluence.wasm"
+component_sha256 = "97d56e679eb8de78e17ee6438bd7138c5b553f3b1b37ade04786819055147761"
+
+[credentials.pat]
+required = true
+scheme = "bearer"
+
+[[permissions.http]]
+method = "GET"
+path = "rest/api/content"
+credential = "pat"
+query = { type = "page", spaceKey = "{space}", status = "current", expand = "version,space", start = "{offset}", limit = "{limit}" }
+
+[[permissions.http]]
+method = "GET"
+path = "rest/api/content/{item_id}"
+credential = "pat"
+query = { expand = "version,space,body.storage" }
+
+[[permissions.http]]
+method = "GET"
+path = "rest/api/content/{item_id}"
+credential = "pat"
+attachment = true
+query = { expand = "container,version" }
+
+[[permissions.http]]
+method = "GET"
+path = "rest/api/content/search"
+credential = "pat"
+attachment = true
+query = { cql = 'type=attachment AND space="{space}"', expand = "container,version", start = "{offset}", limit = "{limit}" }
+
+[[permissions.http]]
+method = "GET"
+path = "download/attachments/{parent_id}/{filename}"
+credential = "pat"
+attachment = true
+query = { version = "{revision}" }

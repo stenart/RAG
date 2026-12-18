@@ -24,6 +24,8 @@ pub enum IndexStage {
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct IndexProgress<'a> {
     pub stage: IndexStage,
+    pub recovered: usize,
+    pub recovered_vectors: usize,
     /// Eligible files processed, including unchanged and skipped documents.
     pub completed: usize,
     /// During discovery this is the number of eligible files found so far.
@@ -64,6 +66,8 @@ pub(crate) struct Progress<'a> {
     started: Instant,
     work_started: Instant,
     pub total: usize,
+    pub recovered: usize,
+    pub recovered_vectors: usize,
     pub completed: usize,
     pub chunks: usize,
     pub errors: usize,
@@ -80,6 +84,8 @@ impl<'a> Progress<'a> {
             started,
             work_started: started,
             total: 0,
+            recovered: 0,
+            recovered_vectors: 0,
             completed: 0,
             chunks: 0,
             errors: 0,
@@ -123,6 +129,8 @@ impl<'a> Progress<'a> {
         };
         (self.notify)(IndexProgress {
             stage,
+            recovered: self.recovered,
+            recovered_vectors: self.recovered_vectors,
             percent,
             completed: self.completed,
             total: self.total,

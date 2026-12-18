@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use rust_rag::credentials::StoredKey;
 use rust_rag::{
     Config, Hit, IndexOptions, Rag, cache, config::EXAMPLE, diagnostics, discovery, trust,
@@ -73,11 +73,21 @@ enum Operation {
     /// Manage API keys in the operating system password store.
     #[command(subcommand)]
     Credential(CredentialCommand),
+    /// Manage installed source plugin permissions.
+    #[command(subcommand)]
+    Plugins(PluginCommand),
+    /// Poll local and remote sources until stopped.
+    Watch,
+    /// Export the last committed index as a portable read-only SQLite file.
+    Snapshot { destination: PathBuf },
     /// Synchronize the database with all configured roots.
     Index {
         /// List eligible and oversized paths without writing or calling models.
         #[arg(long)]
         dry_run: bool,
+        /// Continue a previous interrupted index, including any saved embedding batches.
+        #[arg(long,conflicts_with_all=["rebuild","dry_run"])]
+        resume: bool,
         /// Reprocess unchanged files too.
         #[arg(long)]
         rebuild: bool,
@@ -117,6 +127,14 @@ enum Operation {
 }
 
 #[derive(Subcommand)]
+enum PluginCommand {
+    List,
+    Inspect { name: String },
+    Approve { name: String },
+    Revoke { name: String },
+}
+
+#[derive(Subcommand)]
 enum ConfigCommand {
     /// Check the configuration syntax, paths and setting ranges, without I/O to providers.
     Validate,
@@ -144,36 +162,31 @@ enum CacheCommand {
 enum CredentialCommand {
     /// Save or replace a key, prompting without terminal echo by default.
     Set {
-        model: ModelName,
+        model: String,
         /// Read the key from a pipe instead of prompting.
         #[arg(long)]
         stdin: bool,
     },
     /// Verify that the entry is readable without printing it or contacting the model.
-    Check { model: ModelName },
+    Check { model: String },
     /// Remove the selected account's key from the OS password store.
-    Delete { model: ModelName },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ModelName {
-    Embeddings,
-    Reranker,
-    Chat,
-    Confluence,
+    Delete { model: String },
 }
 
 fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Result<()> {
     use CredentialCommand::{Check, Delete, Set};
-    let model = match command {
-        Set { model, .. } | Check { model } | Delete { model } => model,
+    let name = match &command {
+        Set { model, .. } | Check { model } | Delete { model } => model.as_str(),
     };
-    let confluence = cfg.confluence.credentials();
-    let (name, settings) = match model {
-        ModelName::Embeddings => ("embeddings", &cfg.embeddings),
-        ModelName::Reranker => ("reranker", &cfg.reranker.endpoint),
-        ModelName::Chat => ("chat", &cfg.chat),
-        ModelName::Confluence => ("confluence", &confluence),
+    let credential;
+    let settings = match name {
+        "embeddings" => &cfg.embeddings,
+        "reranker" => &cfg.reranker.endpoint,
+        "chat" => &cfg.chat,
+        _ => {
+            credential = rust_rag::plugins::credential(cfg, name)?;
+            &credential
+        }
     };
     let entry = StoredKey::for_model(settings, name)?;
     let result = match command {
@@ -262,7 +275,10 @@ fn load(cli: &Cli) -> Result<Config> {
     if matches!(cli.command, Operation::Config(ConfigCommand::Validate)) {
         selected.requires_trust = false;
     }
-    let mut cfg = selected.load()?;
+    apply_overrides(cli, selected.load()?)
+}
+
+fn apply_overrides(cli: &Cli, mut cfg: Config) -> Result<Config> {
     if let Operation::Ask {
         citations,
         verify,
@@ -331,7 +347,11 @@ fn main() -> Result<ExitCode> {
     }
     match run(cli) {
         Err(error) if progress_json => {
-            let failure = serde_json::json!({"event": "index_error", "message": diagnostics::index_error(&error)});
+            let failure = serde_json::json!({
+                "event": "index_error",
+                "message": diagnostics::index_error(&error),
+                "checkpoint_saved": error.is::<rust_rag::checkpoint::Interrupted>()
+            });
             let _ = writeln!(io::stderr(), "{failure}");
             Ok(ExitCode::FAILURE)
         }
@@ -435,8 +455,33 @@ database = ".rust-rag/index.sqlite3"
         return Ok(());
     }
 
+    if matches!(cli.command, Operation::Watch) {
+        let mut selected =
+            discovery::select(cli.config.as_deref())?.context("no configuration for watch")?;
+        selected.requires_trust |= cli.require_trust;
+        let pinned = discovery::Selection {
+            path: selected.path.clone(),
+            requires_trust: selected.requires_trust,
+        };
+        return rust_rag::watch::run(selected, || apply_overrides(&cli, pinned.load()?), cli.json);
+    }
     let cfg = load(&cli)?;
     match cli.command {
+        Operation::Plugins(command) => {
+            let (action, name) = match command {
+                PluginCommand::List => ("list", None),
+                PluginCommand::Inspect { name } => ("inspect", Some(name)),
+                PluginCommand::Approve { name } => ("approve", Some(name)),
+                PluginCommand::Revoke { name } => ("revoke", Some(name)),
+            };
+            return rust_rag::plugins::manage(&cfg, action, name.as_deref(), cli.json);
+        }
+        Operation::Index { dry_run: false, .. } => {
+            rust_rag::plugins::prepare(
+                &cfg,
+                !cli.json && io::stdin().is_terminal() && io::stderr().is_terminal(),
+            )?;
+        }
         Operation::Config(ConfigCommand::Validate) => {
             if cli.json {
                 return print_json(&serde_json::json!({"valid":true}));
@@ -473,7 +518,16 @@ database = ".rust-rag/index.sqlite3"
     let rag = Rag::new(cfg)?;
 
     match cli.command {
+        Operation::Snapshot { destination } => {
+            rag.snapshot(&destination)?;
+            if cli.json {
+                return print_json(&serde_json::json!({"snapshot":destination}));
+            }
+            println!("Snapshot saved to {}", destination.display());
+        }
         Operation::Init { .. }
+        | Operation::Plugins(_)
+        | Operation::Watch
         | Operation::ConfigPath
         | Operation::Credential(_)
         | Operation::Trust(_)
@@ -505,6 +559,12 @@ database = ".rust-rag/index.sqlite3"
                 plan.files.len(),
                 plan.oversized.len()
             );
+            if !plan.plugins.is_empty() {
+                println!(
+                    "Configured source plugins (no network requests) · {}",
+                    plan.plugins.join(", ")
+                );
+            }
             if let Some(count) = plan.confluence_spaces {
                 println!(
                     "Confluence spaces configured: {count}. Pages are fetched only during indexing."
@@ -513,19 +573,31 @@ database = ".rust-rag/index.sqlite3"
         }
         Operation::Index {
             rebuild,
+            resume,
             skip_errors,
             progress,
             ..
         } => {
-            let report = rag.index_with_progress(
-                IndexOptions {
-                    rebuild,
-                    skip_errors,
-                },
-                index_output::reporter(progress, cli.json),
-            )?;
+            let reporter = index_output::reporter(progress, cli.json);
+            let report = if resume {
+                rag.resume_index(skip_errors, reporter)?
+            } else {
+                rag.index_with_progress(
+                    IndexOptions {
+                        rebuild,
+                        skip_errors,
+                    },
+                    reporter,
+                )?
+            };
             if cli.json {
                 return print_json(&report);
+            }
+            if report.resumed {
+                println!(
+                    "Recovered {} documents and {} embeddings",
+                    report.recovered, report.recovered_vectors
+                );
             }
             println!(
                 "{} updated, {} unchanged, {} removed, {} skipped, {} chunks",
@@ -550,6 +622,21 @@ database = ".rust-rag/index.sqlite3"
             );
             if let Some(d) = status.dimension {
                 println!("{d}-dimensional embeddings");
+            }
+            if let Some(saved) = status.checkpoint {
+                println!(
+                    "Unfinished index · {} documents · {} saved embedding batches · {}",
+                    saved.completed,
+                    saved.batches,
+                    if saved.resumable {
+                        "run rust-rag index --resume"
+                    } else {
+                        "settings changed, run rust-rag index"
+                    }
+                );
+            }
+            if let Some(watch) = status.watch {
+                println!("{watch}");
             }
             if let Some(sources) = status.sources {
                 for source in sources {

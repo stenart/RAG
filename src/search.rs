@@ -281,11 +281,14 @@ fn lookup(
     let mut db = store::open(&cfg.paths.database, false)?;
     let tx = db.transaction()?;
     let mut meta = store::metadata(&tx)?.context("no completed index. Run rust-rag index")?;
-    let signature = cfg.signature(tokenizer)?;
-    ensure!(
-        meta.signature == signature,
-        "index settings have changed. Run rust-rag index"
-    );
+    if !crate::portable::compatible(cfg, &meta, tokenizer)? {
+        if meta.snapshot {
+            anyhow::bail!(
+                "snapshot embedding model mismatch. Use lexical retrieval or the original embedding endpoint and model"
+            );
+        }
+        anyhow::bail!("index settings have changed. Run rust-rag index");
+    }
     let mode = cfg.retrieval.mode;
     let pool = if mode == Mode::Hybrid {
         (target * 4).max(60).max(limit)
@@ -337,7 +340,7 @@ fn lookup(
     let mut diverse = cfg.deduplication.diverse();
     let mut hits = Vec::new();
     for (id, score) in candidates {
-        let hit = stmt.query_row([id], |r| {
+        let mut hit = stmt.query_row([id], |r| {
             Ok(Hit {
                 id: hits.len() + 1,
                 score,
@@ -348,6 +351,7 @@ fn lookup(
                 text: r.get(4)?,
             })
         })?;
+        hit.path = crate::portable::expand(cfg, hit.path, meta.snapshot)?;
         // Don't submit copies to the reranker. For similar but nonidentical
         // passages, let the final scorer decide which citation survives.
         if distinct(&hit.text) && (cfg.reranker.enabled || diverse(&hit.text)) {

@@ -1,4 +1,4 @@
-//! Build the two core modules, componentize their embedded WIT and link them with WAC.
+//! Build source plugins, link components with WAC and update sibling manifests.
 use std::{
     env, fs,
     path::Path,
@@ -7,13 +7,15 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use wac_graph::{
     CompositionGraph, EncodeOptions, PackageId,
     types::{ItemKind, Package},
 };
 use wit_component::ComponentEncoder;
 
-const CONNECTOR: &str = "rust-rag:confluence/connector@1.0.0";
+const SOURCE: &str = "rust-rag:source/source@1.0.0";
+const HOST: &str = "rust-rag:source/host@1.0.0";
 
 // Panic locations in dependencies can otherwise embed a developer's home path
 // even when debuginfo is stripped. Cargo's encoded form also handles spaces.
@@ -51,6 +53,10 @@ fn build_guests(root: &Path) -> Result<Vec<Value>> {
             "connector",
             "-p",
             "renderer",
+            "-p",
+            "github-wiki",
+            "-p",
+            "example",
             "--message-format=json-render-diagnostics",
         ])
         .stderr(Stdio::inherit())
@@ -66,7 +72,7 @@ fn build_guests(root: &Path) -> Result<Vec<Value>> {
         .context("reading Cargo artifact records")
 }
 
-fn component(graph: &mut CompositionGraph, artifacts: &[Value], name: &str) -> Result<PackageId> {
+fn encode(artifacts: &[Value], name: &str) -> Result<Vec<u8>> {
     let path = artifacts
         .iter()
         .find(|a| a["reason"] == "compiler-artifact" && a["target"]["name"] == name)
@@ -79,40 +85,77 @@ fn component(graph: &mut CompositionGraph, artifacts: &[Value], name: &str) -> R
         })
         .with_context(|| format!("Cargo did not produce {name}.wasm"))?;
     let module = fs::read(path).with_context(|| format!("cannot read {path}"))?;
-    let bytes = ComponentEncoder::default()
+    ComponentEncoder::default()
         .module(&module)?
         .validate(true)
-        .encode()?;
+        .encode()
+}
+
+fn component(graph: &mut CompositionGraph, artifacts: &[Value], name: &str) -> Result<PackageId> {
+    let bytes = encode(artifacts, name)?;
     let package = Package::from_bytes(&format!("rust-rag:{name}"), None, bytes, graph.types_mut())?;
     Ok(graph.register_package(package)?)
 }
 
-fn main() -> Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifacts = build_guests(root)?;
+fn compose_confluence(artifacts: &[Value]) -> Result<Vec<u8>> {
     let mut graph = CompositionGraph::new();
-    let connector = component(&mut graph, &artifacts, "connector").context("encoding connector")?;
-    let renderer = component(&mut graph, &artifacts, "renderer").context("encoding renderer")?;
+    let connector = component(&mut graph, artifacts, "connector").context("encoding connector")?;
+    let renderer = component(&mut graph, artifacts, "renderer").context("encoding renderer")?;
     wac_graph::plug(&mut graph, vec![renderer], connector)
         .context("linking renderer to connector")?;
-    let bytes = graph.encode(EncodeOptions::default())?;
+    Ok(graph.encode(EncodeOptions::default())?)
+}
 
-    // WAC can forward unmatched imports. This plugin must be fully self-contained.
-    let plugin = Package::from_bytes("rust-rag:confluence", None, bytes, graph.types_mut())?;
+fn save(root: &Path, name: &str, bytes: Vec<u8>) -> Result<()> {
+    // WAC forwards unmatched imports. Only the common host API can be used.
+    let mut graph = CompositionGraph::new();
+    let plugin = Package::from_bytes(&format!("rust-rag:{name}"), None, bytes, graph.types_mut())?;
     let world = &graph.types()[plugin.ty()];
     ensure!(
-        world.imports.is_empty(),
+        world.imports.keys().all(|n| n.as_str() == HOST),
         "unexpected component imports: {:?}",
         world.imports.keys()
     );
     ensure!(
         world.exports.len() == 1
-            && matches!(world.exports.get(CONNECTOR), Some(ItemKind::Instance(_))),
-        "expected only {CONNECTOR}, got {:?}",
+            && matches!(world.exports.get(SOURCE), Some(ItemKind::Instance(_))),
+        "expected only {SOURCE}, got {:?}",
         world.exports.keys()
     );
-    let path = root.join("confluence.wasm");
+    let path = root.join(name).join(format!("{name}.wasm"));
+    let manifest = path.with_file_name("manifest.toml");
+    let digest = format!("{:x}", Sha256::digest(plugin.bytes()));
+    if manifest.try_exists()? {
+        let text = fs::read_to_string(&manifest)?;
+        let mut lines = text
+            .lines()
+            .filter(|l| l.starts_with("component_sha256 = "));
+        let line = lines
+            .next()
+            .context("missing component_sha256 in manifest")?;
+        ensure!(
+            lines.next().is_none(),
+            "multiple component hashes in manifest"
+        );
+        let updated = text.replacen(line, &format!("component_sha256 = \"{digest}\""), 1);
+        if updated != text {
+            fs::write(manifest, updated)?;
+        }
+    }
     fs::write(&path, plugin.bytes()).with_context(|| format!("writing {}", path.display()))?;
-    println!("Built {} ({} bytes)", path.display(), plugin.bytes().len());
+    println!(
+        "Built {} ({} bytes) {digest}",
+        path.display(),
+        plugin.bytes().len()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let artifacts = build_guests(root)?;
+    save(root, "confluence", compose_confluence(&artifacts)?)?;
+    save(root, "github-wiki", encode(&artifacts, "github_wiki")?)?;
+    save(root, "example", encode(&artifacts, "example")?)?;
     Ok(())
 }

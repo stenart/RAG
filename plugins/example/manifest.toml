@@ -1,0 +1,7 @@
+id = "example"
+version = "1.0.0"
+interface = "rust-rag:source@1.0.0"
+component = "example.wasm"
+component_sha256 = "200d91169f1511bfb6f9d428d3b8573e8827799798dbaa4383b86bedcfffb629"
+
+[permissions]

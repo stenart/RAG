@@ -1,5 +1,5 @@
 //! Exercise the composed plugin, host HTTP boundary and SQLite sync through the CLI.
-#![cfg(feature = "confluence")]
+#![cfg(feature = "plugins")]
 
 use std::{
     fs,
@@ -84,6 +84,7 @@ fn detail(id: u32, version: u32, word: &str) -> Exchange {
 
 struct Wiki {
     dir: TempDir,
+    profile: TempDir,
     server: Server,
     base: String,
 }
@@ -115,12 +116,39 @@ component = {}
 component_sha256 = "{:x}"
 page_size = 1
 max_pages = 2
+[confluence.retry]
+max_retries = 0
 "#,
                 toml::Value::String(component.display().to_string()),
                 Sha256::digest(fs::read(&component)?)
             ),
         )?;
-        Ok(Self { dir, server, base })
+        let wiki = Self {
+            dir,
+            server,
+            base,
+            profile: tempdir()?,
+        };
+        if enabled {
+            wiki.approve()?;
+        }
+        Ok(wiki)
+    }
+
+    fn approve(&self) -> Result<()> {
+        let yes = self.profile.path().join("yes");
+        fs::write(&yes, "yes\n")?;
+        let out = self.run_with_input(
+            &["plugins", "approve", "confluence"],
+            vec![],
+            fs::File::open(yes)?.into(),
+        )?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
     }
 
     fn run(&self, args: &[&str], expected: Vec<Exchange>) -> Result<Output> {
@@ -136,6 +164,8 @@ max_pages = 2
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-rag"));
         cmd.current_dir(self.dir.path())
             .stdin(stdin)
+            .env("XDG_CONFIG_HOME", self.profile.path())
+            .env("HOME", self.profile.path())
             .env("RUST_RAG_MERGE_CONFIG", "0")
             .env_remove("RUST_RAG_CONFIG")
             .env_remove("RUST_RAG_DB")
@@ -265,6 +295,7 @@ fn built_in_connector_combines_local_and_wiki_sources_until_disabled() -> Result
     connector.insert("enabled".into(), true.into());
     fs::write(&config, toml::to_string(&settings)?)?;
 
+    wiki.approve()?;
     let report = wiki.ok(
         &["index"],
         vec![list(0, 123, 1, false), detail(123, 1, "bluebell")],

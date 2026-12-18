@@ -20,6 +20,8 @@ proxy = "system"
 [paths]
 roots = ["."]
 database = ".rust-rag/index.sqlite3"
+# Optional common root for portable citations and 'rust-rag snapshot FILE'.
+# relative_root = "."
 # Shared local tokenizer for chunking and request budgets. Without a local
 # file, chunking uses characters. See per-model tokenization choices below.
 # tokenizer = "models/tokenizer.json"
@@ -35,18 +37,44 @@ fast_incremental = true
 # Uncomment to replace the built-in extension list.
 # extensions = ["pdf", "docx", "xlsx", "md", "rs", "py", "ts"]
 
-# Optional Confluence Data Center 10 page sync during 'index'.
-# Build with --features confluence. Use roots = [] above for a wiki-only index.
-# Use your server's context path without /rest/api. Never put a PAT in TOML.
-# [confluence]
+# 'rust-rag index --resume' continues an interrupted manual refresh.
+# 'rust-rag watch' keeps a separate checkpoint per scheduled source.
+[watch]
+local_interval_seconds = 60
+remote_interval_seconds = 900
+max_backoff_seconds = 3600
+
+# Optional publisher plugins. Install with --features plugins.
+# Use roots = [] above for remote-only indexing. Never put tokens here.
+# Review 'rust-rag plugins inspect company-wiki' before approving access.
+# [plugins.company-wiki]
+# plugin = "confluence"
 # enabled = true
 # base_url = "https://wiki.example.org/confluence"
 # spaces = ["ENG", "OPS"]
-# api_key_env = "RUST_RAG_CONFLUENCE_PAT"
-# Instead of api_key_env, choose the OS store and run 'rust-rag credential set confluence'.
-# api_key_keyring = "company-wiki"
+# interval_seconds = 1800
 # page_size = 50
 # max_pages = 10000
+# [plugins.company-wiki.credentials.pat]
+# keyring = "company-wiki"   # rust-rag credential set company-wiki.pat
+# # env = "RUST_RAG_CONFLUENCE_PAT"  # alternative to keyring
+# [plugins.company-wiki.attachments]
+# enabled = true
+# extensions = ["pdf", "docx", "xlsx"]
+# max_bytes = 16777216
+# max_attachments = 10000
+# [plugins.company-wiki.retry]
+# max_retries = 3
+# initial_delay_seconds = 2
+# max_delay_seconds = 30
+
+# GitHub.com Wiki requires Git 2.31+ on PATH.
+# [plugins.project-wiki]
+# plugin = "github-wiki"
+# enabled = true
+# repository = "owner/repository"
+# interval_seconds = 3600
+# credentials.pat.keyring = "project-wiki" # omit for public access
 
 [chunking]
 # Units are Unicode characters by default, tokens with paths.tokenizer.

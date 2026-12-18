@@ -9,13 +9,13 @@ use quick_xml::{
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod component {
     wit_bindgen::generate!({
-        path: "../wit",
+        path: "../../wit",
         world: "renderer-component",
     });
 
     struct Component;
 
-    impl exports::rust_rag::confluence::renderer::Guest for Component {
+    impl exports::rust_rag::source::renderer::Guest for Component {
         fn render(storage: String) -> Result<String, String> {
             super::render(&storage)
         }

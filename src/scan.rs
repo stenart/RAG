@@ -27,6 +27,8 @@ pub struct Plan {
     /// Discover remote pages only on a real refresh, never during a dry run.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confluence_spaces: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
 }
 
 pub(crate) fn supported(cfg: &Config, path: &Path) -> bool {
@@ -62,6 +64,11 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
     let mut files = BTreeSet::new();
     let mut oversized = BTreeSet::new();
     let mut reserved = cfg.sources.clone();
+    reserved.extend(
+        crate::plugins::reserved(cfg)
+            .iter()
+            .filter_map(|p| p.canonicalize().ok()),
+    );
     let cache = crate::cache::path(cfg);
     for path in [&cfg.paths.database, &cache]
         .into_iter()
@@ -119,12 +126,20 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
             .build();
 
         for item in walker {
+            if crate::watch::cancelled() {
+                crate::watch::check_cancelled()?;
+            }
             let item = item.with_context(|| format!("cannot scan {}", root.display()))?;
             if let Some(err) = item.error() {
                 anyhow::bail!("error reading ignore rules: {err}");
             }
             let p = item.path();
             if !item.file_type().is_some_and(|ty| ty.is_file())
+                || p.ancestors().any(|a| {
+                    a.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.starts_with(".rust-rag-work-"))
+                })
                 || !supported(cfg, p)
                 || reserved.iter().any(|r| r == p)
             {
@@ -147,6 +162,7 @@ pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> R
         "scan complete"
     );
     Ok(Plan {
+        plugins: crate::plugins::instances(cfg)?.into_keys().collect(),
         files: files.into_iter().collect(),
         oversized: oversized.into_iter().collect(),
         confluence_spaces: cfg

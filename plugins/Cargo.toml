@@ -1,24 +1,29 @@
 [workspace]
-members = ["connector", "renderer"]
+members = ["confluence/connector", "confluence/renderer", "github-wiki", "example", "source-sdk"]
 resolver = "3"
 
 [workspace.dependencies]
+source-sdk = { path = "source-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+percent-encoding = "2"
 wit-bindgen = { version = "=0.58.0", default-features = false, features = ["macros", "realloc", "std"] }
 
 [package]
-name = "confluence-build"
+name = "source-build"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 publish = false
 
 [[bin]]
-name = "confluence-build"
+name = "source-build"
 path = "compose.rs"
 
 [dependencies]
 anyhow = "1"
 serde_json = "1"
+sha2 = "0.10"
 wac-graph = "=0.12.1"
 wit-component = "=0.258.0"
 
