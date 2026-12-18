@@ -36,6 +36,10 @@ Choose a fresh or empty output directory. The build script also works on other n
 
 GitHub isolates caches created on different tags. Running the build workflow from the default branch allows releases to reuse caches across tags. Every build still checks out the verified release commit. GitHub may evict inactive entries, in which case the corresponding steps run again.
 
+GitHub makes `workflow_run` caches read-only by default. Only the Windows build job requests [cache write access](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#cache-access-for-low-trust-workflow-triggers), after the preceding job confirms a published release from this repository and matches its tag to the triggering SHA. The build never consumes code or artifacts from pull requests. Its repository token has read-only access.
+
+To repopulate evicted caches, rerun the original **Release published** job for that release. The current workflow checks the existing asset against GitHub's SHA-256 digest and skips the upload job if the ZIP is already attached. It still exercises the build cache and package checks. Check **Actions → Caches** for the `rag-` entries on the default branch. For identical inputs the build log should show reuse of the CLI and all plugins.
+
 - Cargo downloads and versioned vendored sources use both lockfiles. The native instrumentation pass, profile-use pass and WASM builds use separate Cargo target directories. Keys include the Rust and Cargo versions, MSVC and Windows SDK versions, profile overrides and build script.
 - Checksummed outputs are reused independently for the CLI and each plugin. Native sources, embedded resources and training inputs invalidate the CLI. A change to one plugin's Rust code or manifest rebuilds that plugin. Shared SDK or interface changes invalidate all consumers.
 - A training-only change can reuse the instrumented binary. Every training run starts with an empty profile directory. The merged profile digest goes in the compiler flags to prevent reusing code optimized with a different profile.

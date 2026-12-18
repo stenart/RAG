@@ -21,6 +21,7 @@ jobs:
     outputs:
       release_id: ${{ steps.validate.outputs.release_id }}
       sha: ${{ steps.validate.outputs.sha }}
+      verified_existing: ${{ steps.validate.outputs.verified_existing }}
     steps:
       - name: Verify the release and resolve its tag before checking out code
         id: validate
@@ -28,6 +29,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_RUN: ${{ github.event.workflow_run.display_title }}
           RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+          RELEASE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
           set -euo pipefail
           [[ "$RELEASE_RUN" =~ ^release-([0-9]+)$ ]]
@@ -39,8 +41,25 @@ jobs:
           echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
+          # A replay can repair missing caches even after a successful release.
+          # A fresh PGO build may differ. Never replace the public ZIP on replay.
+          if [[ "$RELEASE_ATTEMPT" =~ ^[0-9]+$ && "$RELEASE_ATTEMPT" -gt 1 ]]; then
+            asset=$(jq -c '.assets[] | select(.name == "rust-rag-windows-x86_64.zip")' <<<"$release")
+            if [[ -n "$asset" ]]; then
+              id=$(jq -er 'select(.state == "uploaded") | .id' <<<"$asset")
+              digest=$(jq -er '.digest' <<<"$asset")
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              gh api "repos/$GITHUB_REPOSITORY/releases/assets/$id" -H "Accept: application/octet-stream" > "$RUNNER_TEMP/existing.zip"
+              echo "${digest#sha256:}  $RUNNER_TEMP/existing.zip" | sha256sum --check
+              echo "verified_existing=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
   build:
     needs: verify
+    # workflow_run is cache-read-only by default. Only build a published,
+    # same-repository release verified above. Never consume a triggering artifact.
+    cache-mode: write
     runs-on: windows-2025
     timeout-minutes: 180
     permissions:
@@ -145,6 +164,7 @@ jobs:
   # Only this job can write to releases. It never checks out or runs the build.
   publish:
     needs: [verify, build]
+    if: needs.verify.outputs.verified_existing != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
