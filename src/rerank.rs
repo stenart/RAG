@@ -50,13 +50,9 @@ impl RerankApi {
         let mut scores: Scores = match self {
             Self::Rerank => remote.post(self.route(), body)?,
             Self::Chat => {
-                let reply: Value = remote.post(self.route(), body)?;
-                let content = reply
-                    .pointer("/choices/0/message/content")
-                    .and_then(Value::as_str)
-                    .context("chat reranker returned no message content")?;
-                serde_json::from_str(content)
-                    .context("chat reranker returned invalid score JSON")?
+                let content = remote.chat_completion(body, true)?;
+                serde_json::from_str(&content)
+                    .map_err(|_| anyhow::anyhow!("chat reranker returned invalid score JSON"))?
             }
         };
         ensure!(
@@ -128,7 +124,7 @@ pub(crate) fn rerank(
     let remote = Remote::new(cfg, &cfg.reranker.endpoint, "reranker")?;
     let mut pending = hits.as_mut_slice();
     while !pending.is_empty() {
-        let (count, body) = batch(cfg, query, pending, &remote)?;
+        let (count, body) = remote.plan(|| batch(cfg, query, pending, &remote))?;
         let scores = cfg
             .reranker
             .api

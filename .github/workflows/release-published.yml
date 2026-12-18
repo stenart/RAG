@@ -1,0 +1,19 @@
+name: Release published
+run-name: release-${{ github.event.release.id }}
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+# The Windows workflow listens for this trusted event on the default branch.
+# A cache saved in a tag workflow cannot be restored by a different tag.
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the published release and commit
+        env:
+          RELEASE_ID: ${{ github.event.release.id }}
+        run: echo "Published release $RELEASE_ID at $GITHUB_SHA"

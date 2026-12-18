@@ -44,7 +44,9 @@ The adapter registers its tools even if it cannot find the CLI or configuration.
 
 ## Configuration and credentials
 
-Rust RAG merges [platform user settings](../README.md#configuration-discovery) with the project’s `rag.toml`. A project can supply just `[paths]` and inherit embedding, reranking and chat models. Remove placeholder keys in older project files to inherit those values. Set `RUST_RAG_CONFIG` to replace the project file. Set `RUST_RAG_MERGE_CONFIG=0` to load only the highest-priority file. Run `rust-rag --json config-path` from the worktree root to see all files in load order.
+Rust RAG merges [platform user settings](../README.md#configuration-discovery) with the project’s `rag.toml`. A project can supply just `[paths]` and inherit providers and model settings. Set `RUST_RAG_CONFIG` to replace the project file. Set `RUST_RAG_MERGE_CONFIG=0` to load only the highest-priority file. Run `rust-rag --json config-path` from the worktree root to see all files in load order.
+
+**Upgrading to 0.6.1** requires migrating any inline model URLs or credential settings in **every active file**. Move `base_url` and either `api_key_env` or `api_key_keyring` to a [named provider](../docs/providers.md). Set `provider` in each model section that uses it. Remove unused placeholders from older files. Run `rust-rag config validate` to check the merged configuration. To edit settings interactively, run `rust-rag` with no arguments in a terminal.
 
 The plugin pins the primary file at startup for automatic retrieval, prompt fitting and manual tools. It runs the CLI in the Git worktree root or the project directory outside Git. Restart OpenCode after changing paths or environment variables. An invalid explicit override blocks fallback. On Windows, default executable lookup uses absolute PATH entries to avoid running a same-named executable from the checkout.
 
@@ -52,7 +54,28 @@ For a [project configuration](../README.md#project-trust), the plugin checks the
 
 A shared user configuration can add references to conversations in any project where this plugin is active. Check its document roots and providers. Set `RUST_RAG_CONFIG` to a trusted absolute path if you want to bypass project-level configuration.
 
-Rust handles [system trust, proxies](../README.md#system-certificates-and-proxies) and [OS credentials](../README.md#os-password-store) for its own model and tokenizer requests. For example, set `api_key_keyring = "work-embeddings"` in `[embeddings]` and run `rust-rag credential set embeddings` in a terminal in the same login session. The plugin never registers a credential management tool. OpenCode's generation provider retains its own authentication and networking settings.
+Rust handles [system trust, proxies](../README.md#system-certificates-and-proxies) and [OS credentials](../README.md#os-password-store) for its own model and tokenizer requests. The following example shares a single credential between vector retrieval and the `rag_ask` tool. Substitute your own server URL and model IDs.
+
+```toml
+[providers.work]
+base_url = "https://models.example.org/v1"
+api_key_keyring = "work-models"
+
+[retrieval]
+mode = "vector"
+
+[embeddings]
+provider = "work"
+model = "embed"
+
+[chat]
+provider = "work"
+model = "reader"
+```
+
+In the same login session, run `rust-rag credential list` and then `rust-rag credential set provider.work`. To use an environment variable instead, replace the keyring line with `api_key_env = "WORK_MODEL_KEY"`. For the built-in OpenAI and Claude services, select `provider = "openai"` or `provider = "claude"` in `[chat]` and use the matching model ID. See [provider capabilities and authentication](../docs/providers.md).
+
+The plugin never registers a credential management tool. OpenCode's generation provider retains its own authentication and networking settings in OpenCode. Changing Rust RAG's `[chat]` settings affects `rag_ask` and optional answer verification. Automatic injection uses the retrieval settings and sends the selected passages to the model you chose in OpenCode.
 
 ## Dynamic context budget
 
@@ -81,9 +104,11 @@ If the full prompt exceeds the window, Rust measures the prompt without the matc
 
 **Other SDKs** only expose a partial view before transport. The plugin estimates space from visible history, tools and available system text, and omits unverified references. It cannot enforce their final request sizes or change their generation settings. Without a selected config the plugin leaves provider traffic alone.
 
-## Retrieval tokenizers
+## Rust RAG model tokenizers
 
-Set `tokenizer_source = "remote"` in `[embeddings]`, `[reranker]` or both to call each model's `/v1/tokenize` endpoint before sending it retrieval requests. For native vLLM set `tokenize_endpoint = "/tokenize"` and `tokenize_field = "prompt"` in those sections. Keep `/v1/tokenize` when a gateway exposes that path. Set `tokenizer_source = "local"` to require a local tokenizer JSON. See [model settings and supported replies](../README.md#tokenization-for-embeddings-and-reranking).
+Set `tokenizer_source = "remote"` on a compatible custom provider or individually in `[embeddings]`, `[reranker]` or `[chat]`. The default custom route is `/v1/tokenize`. For native vLLM use `tokenize_endpoint = "/tokenize"` and `tokenize_field = "prompt"` for text. Include any gateway prefix in the path. Set `tokenize_field = "messages"` in `[chat]` if the server accepts structured chat messages.
+
+The built-in Claude provider uses Anthropic’s message counting API when remote counting is selected. Use local counting for the built-in OpenAI provider. Set `tokenizer_source = "local"` and `tokenizer = "path/to/tokenizer.json"` to require a specific local tokenizer. See the [provider guide](../docs/providers.md#select-a-tokenizer).
 
 The final OpenCode prompt check stays local. Remote counting can add several requests per lookup, especially for reranking. To reuse counts and query embeddings across sessions, enable the [optional persistent cache](../README.md#persistent-model-cache). The cache stores unencrypted vectors and counts, without raw questions or passages. If automatic lookup exceeds the default five seconds, tune `RUST_RAG_INJECT_TIMEOUT_MS` or reduce `reranker.candidates`. A failed lookup omits automatic references.
 
@@ -134,7 +159,8 @@ The JSON response contains `context`, the initial number of `chunks` and a `skip
 ### What gets sent
 
 * The `experimental.chat.messages.transform` hook reads the latest user message's visible text. It omits attachments, prior messages, tool output, ignored parts and synthetic text from the retrieval query. The original prompt remains intact.
-* In `lexical` mode with reranking disabled, retrieval stays local. In `vector` and `hybrid` modes, **each new question may be sent to the configured embedding service**. Automatic retrieval does not call Rust RAG's chat endpoint.
+* In `lexical` mode with reranking disabled, retrieval stays local. In `vector` and `hybrid` modes, **each new question may be sent to the configured embedding service**. An enabled reranker can send questions and passages to its own model, including a chat model when `api = "chat"`.
+* Remote tokenizers can receive text that is later trimmed. If `rag_ask` uses remote chat counting, the tokenizer can receive the question, evidence and any draft submitted for verification. The OpenCode conversation stays out of these counting requests.
 * **OpenCode's model receives the retrieved excerpts** in a synthetic user text part, even in lexical mode. Each excerpt includes a citation with a project-relative source or basename, extracted line range and any page or sheet label. The block marks references as untrusted. Only index content appropriate to share with that provider.
 * The plugin operates on outgoing messages. It removes its older blocks and reuses a lookup during tool rounds for the same turn. It keeps at most one result per session for the latest 16 sessions in plugin memory. It never saves these blocks as chat memory or automatically reindexes files.
 

@@ -112,10 +112,12 @@ fn ask_inherits_user_model_and_project_window_unless_merging_is_disabled() -> Re
         &p.user,
         format!(
             r#"
-[chat]
+[providers.answer]
 base_url = "http://{addr}/v1"
-model = "shared-chat"
 api_key_env = "CHAT_TEST_KEY"
+[chat]
+provider = "answer"
+model = "shared-chat"
 context_limit = 1
 "#
         ),
@@ -186,12 +188,12 @@ exclude = ["**/*.md"]
 #[test]
 fn trust_tracks_inherited_settings_including_pinned_opencode_calls() -> Result<()> {
     let p = Fixture::new()?;
-    fs::write(&p.user, "[chat]\nmodel='first'")?;
+    fs::write(&p.user, "[chat]\nprovider='openai'\nmodel='first'")?;
     fs::write(p.project.join("rag.toml"), "[paths]\nroots=['notes.md']")?;
     let approved = p.run(&["trust", "grant"])?;
     let pinned = ["--config", "rag.toml", "--require-trust", "trust", "status"];
     assert_eq!(p.run(&pinned)?["revision"], approved["revision"]);
-    fs::write(&p.user, "[chat]\nmodel='second'")?;
+    fs::write(&p.user, "[chat]\nprovider='openai'\nmodel='second'")?;
     assert_eq!(p.run(&pinned)?["trusted"], false);
     assert_eq!(p.run(&["trust", "status"])?["trusted"], false);
     assert!(!p.cli().arg("index").output()?.status.success());
@@ -199,6 +201,13 @@ fn trust_tracks_inherited_settings_including_pinned_opencode_calls() -> Result<(
     let updated = p.run(&["trust", "grant"])?;
     assert_ne!(updated["revision"], approved["revision"]);
     assert_eq!(p.run(&pinned)?["trusted"], true);
+    // The same model can now use a different credential through its provider.
+    fs::write(
+        &p.user,
+        "[chat]\nprovider='openai'\nmodel='second'\n[providers.openai]\napi_key_keyring='work'",
+    )?;
+    assert_eq!(p.run(&pinned)?["trusted"], false);
+    assert_eq!(p.run(&["trust", "status"])?["trusted"], false);
     Ok(())
 }
 
@@ -243,12 +252,12 @@ fn changing_chat_endpoint_does_not_forward_an_inherited_key() -> Result<()> {
     fs::write(
         &p.user,
         format!(
-            "[chat]\nbase_url='http://{addr}/other'\nmodel='shared-chat'\napi_key_env='CHAT_TEST_KEY'"
+            "[providers.answer]\nbase_url='http://{addr}/other'\napi_key_env='CHAT_TEST_KEY'\n[chat]\nprovider='answer'\nmodel='shared-chat'"
         ),
     )?;
     fs::write(
         p.project.join("rag.toml"),
-        format!("timeout_seconds=5\n[chat]\nbase_url='http://{addr}/v1'"),
+        format!("timeout_seconds=5\n[providers.answer]\nbase_url='http://{addr}/v1'"),
     )?;
     p.grant_and_index()?;
     p.ask(&server, None)
@@ -262,12 +271,12 @@ fn explicit_credential_source_replaces_inherited_keyring_setting() -> Result<()>
     fs::write(
         &p.user,
         format!(
-            "[chat]\nbase_url='http://{addr}/v1'\nmodel='shared-chat'\napi_key_keyring='unused'"
+            "[providers.answer]\nbase_url='http://{addr}/v1'\napi_key_keyring='unused'\n[chat]\nprovider='answer'\nmodel='shared-chat'"
         ),
     )?;
     fs::write(
         p.project.join("rag.toml"),
-        "timeout_seconds=5\n[chat]\napi_key_env='CHAT_TEST_KEY'",
+        "timeout_seconds=5\n[providers.answer]\napi_key_env='CHAT_TEST_KEY'",
     )?;
     p.grant_and_index()?;
     p.ask(&server, Some("Bearer fake-test-key"))
@@ -300,7 +309,7 @@ fn confluence_url_override_clears_the_inherited_pat_source() -> Result<()> {
 #[test]
 fn disabling_merging_restores_single_file_init_and_grant_scope() -> Result<()> {
     let p = Fixture::new()?;
-    fs::write(&p.user, "[chat]\nmodel='shared'")?;
+    fs::write(&p.user, "[chat]\nprovider='openai'\nmodel='shared'")?;
     let single = |args: &[&str]| success(p.cli().env("RUST_RAG_MERGE_CONFIG", "OFF").args(args));
     single(&["init"])?;
     let project = p.project.join("rag.toml");

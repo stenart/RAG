@@ -168,8 +168,10 @@ timeout_seconds=5
 proxy="direct"
 [retrieval]
 mode="vector"
-[embeddings]
+[providers.vectors]
 base_url="http://{}/v1"
+[embeddings]
+provider="vectors"
 model="mock"
 "#,
         server.server_addr()

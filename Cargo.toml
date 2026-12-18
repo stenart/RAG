@@ -1,6 +1,6 @@
 [package]
 name = "rust-rag"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.97"
 description = "Local document search and grounded answers for the terminal and OpenCode"
@@ -11,6 +11,7 @@ base64 = { version = "0.23.1", optional = true }
 blake3 = "1.8.9"
 calamine = "0.40.0"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+crossterm = "0.29.0"
 ctrlc = { version = "3.5.4", features = ["termination"] }
 dirs = "7.0.0"
 globset = "0.4.22"
@@ -20,6 +21,7 @@ ignore = "0.4.35"
 keyring-core = "1.1.0"
 pdf-extract = "0.12.1"
 quick-xml = "0.42.0"
+ratatui = { version = "0.30.2", default-features = false, features = ["std", "crossterm_0_29", "underline-color"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls-no-provider", "system-proxy"] }
 rpassword = "7.5.5"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
@@ -27,12 +29,15 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
+similar = { version = "3.3.0", default-features = false, features = ["std", "text"] }
 source-sdk = { path = "plugins/source-sdk", optional = true }
 tempfile = "3.27.0"
 tokenizers = { version = "1.0.0", default-features = false, features = ["convert", "regex", "normalizers", "bpe", "unigram", "wordpiece", "wordlevel", "unicode-scripts"] }
 toml = "1.2.3"
+toml_edit = "0.25.22"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "json"] }
+unicode-width = "0.2.3"
 wasmtime = { version = "51.0.2", optional = true, default-features = false, features = ["anyhow", "std", "runtime", "component-model", "cranelift"] }
 zeroize = "1.9.2"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }

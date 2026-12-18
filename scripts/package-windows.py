@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import tomllib
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,9 @@ def verify(directory: Path, smoke_test: bool) -> None:
             raise ValueError(f"Invalid WebAssembly component or manifest for {name}")
 
     if smoke_test:
+        subprocess.run(
+            [exe, "config", "generate", "--check"], cwd=directory, check=True, timeout=60,
+        )
         # Resolve the default plugins directory next to the shipped TOML file.
         result = subprocess.run(
             [exe, "--config", "rag.example.toml", "--json", "plugins", "list"],
@@ -70,11 +73,13 @@ def package(stage: Path, output: Path, smoke_test: bool) -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         archive = Path(temp) / output.name
-        with ZipFile(archive, "w", compression=ZIP_DEFLATED, compresslevel=9) as bundle:
-            for name in sorted(expected):
-                bundle.write(stage / name, name)
-            for name in ("README.md", "rag.example.toml"):
-                bundle.write(ROOT / name, name)
+        # Fixed ZIP metadata keeps the digest stable across reruns and cache
+        # restores even when the new checkout has different timestamps.
+        with ZipFile(archive, "w") as bundle:
+            for name in [*sorted(expected), "README.md", "rag.example.toml"]:
+                path = (stage if name in expected else ROOT) / name
+                bundle.writestr(ZipInfo(name), path.read_bytes(),
+                                compress_type=ZIP_DEFLATED, compresslevel=9)
         extracted = Path(temp) / "extracted package"
         with ZipFile(archive) as bundle:
             bundle.extractall(extracted)

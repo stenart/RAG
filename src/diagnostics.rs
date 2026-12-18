@@ -259,19 +259,19 @@ fn check_model(
         } else if model.api_key_env.is_none() {
             report.add(credential, Pass, "No API key configured.");
         } else if credentials::resolve(model, section, &url).is_ok() {
-            report.add(credential, Pass, "Valid bearer key in environment.");
+            report.add(credential, Pass, "Valid API key in environment.");
         } else {
             report.add(
                 credential,
                 Error,
-                "Check api_key_env and set a nonempty key without whitespace.",
+                "Check the provider's api_key_env and set a nonempty key without whitespace.",
             );
         }
     } else {
         report.add(
             endpoint,
             Error,
-            "Set model and a valid HTTP(S) base_url without credentials.",
+            "Set model and provider. Use a valid HTTP(S) base_url without credentials for custom providers.",
         );
     }
     let limit = model.context_limit.unwrap_or(cfg.context_limit);

@@ -5,7 +5,7 @@ The roadmap covers the Rust library, CLI, and OpenCode plugin. Each planned item
 | Version | Focus | Status |
 | --- | --- | --- |
 | v0.6.0 | Diagnostics, project trust, caching, adaptive retrieval and deduplication | Complete |
-| v0.6.1 | Retrieval correctness, freshness checks, dependency remediation and baseline evaluation | Planned |
+| v0.6.1 | Interactive terminal, shared providers, chat token counting, incremental sources and Windows packages | [Release notes](docs/release-notes-v0.6.1.md) |
 | v0.6.2 | Retrieval explanations, filtering, context expansion and ranking controls | Planned |
 | v0.6.3 | Local CPU embeddings and strict offline mode | Planned |
 | v0.7.0 | Persistent memory and conversation-aware query rewriting | Planned |
@@ -17,13 +17,19 @@ The roadmap covers the Rust library, CLI, and OpenCode plugin. Each planned item
 
 ## Available on trunk
 
+- [x] [Terminal interface and editor](docs/tui.md) with command forms, permission review and a [generated TOML reference](rag.example.toml).
+- [x] [Named model providers](docs/providers.md) with shared credentials, native Claude, per-model remote counting and optional answer verification.
+- [x] [Windows release packaging](docs/releases.md) with independently cached CLI and Wasm components.
+
 - [x] [Resume interrupted indexing](README.md#resume-an-interrupted-index) with durable document and embedding checkpoints.
 - [x] [Portable snapshots](docs/snapshots.md) with relative local citations for offline readers.
 - [x] [Source plugins](docs/plugins.md) with reviewed capabilities, OS credentials and third-party WASM loading.
 - [x] [Confluence attachments](plugins/confluence/README.md) and incremental [GitHub Wiki](docs/github-wiki.md) retrieval.
 - [x] [Scheduled indexing](docs/watch.md) with separate local and remote intervals, retries and recovery.
 
-## v0.6.1
+## Remaining work from the original v0.6.1 targets
+
+The items below retain their original issue numbers. Some have partial implementations. They remain open until all acceptance criteria have been verified.
 
 - [ ] [Literal and path search (#12)](https://github.com/stenart/RAG/issues/12) — Distinguish `C++` from `C#`, boost `retry_delay` as a unit, and find `backoff.rs` even when its name never appears in the file.
 - [ ] [Code-aware deduplication (#13)](https://github.com/stenart/RAG/issues/13) — Keep snippets with different behavior distinct, including Python blocks with different indentation.

@@ -275,6 +275,19 @@ env='EXAMPLE_TOKEN'
     assert_eq!(p.ok(&inspect, None)?["approved"], true);
     fs::write(&p.config, make("OTHER", 1200))?;
     assert_eq!(p.ok(&inspect, None)?["approved"], false);
+    let stale = p.cli(
+        &[
+            "plugins",
+            "approve",
+            "docs",
+            "--review-digest",
+            summary["digest"].as_str().unwrap(),
+        ],
+        Some("yes\n"),
+    )?;
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("changed since inspection"));
+    assert_eq!(p.ok(&inspect, None)?["approved"], false);
     fs::write(&p.config, make("ENG", 1200))?;
     assert_eq!(
         p.ok(&["plugins", "revoke", "docs"], None)?["approved"],

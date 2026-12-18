@@ -32,9 +32,11 @@ proxy = "direct"
 [chunking]
 size = 8192
 overlap = 0
-[chat]
-model = "reader"
+[providers.answer]
 base_url = "http://{host}/v1"
+[chat]
+provider = "answer"
+model = "reader"
 {settings}
 "#
             ),

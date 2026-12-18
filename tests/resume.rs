@@ -201,8 +201,10 @@ size=8
 overlap=0
 [retrieval]
 mode="vector"
-[embeddings]
+[providers.vectors]
 base_url="http://{}/v1"
+[embeddings]
+provider="vectors"
 model="test"
 "#,
             server.server_addr()

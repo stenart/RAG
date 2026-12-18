@@ -275,7 +275,7 @@ pub fn instances(cfg: &Config) -> Result<BTreeMap<String, Instance>> {
     list.retain(|_, instance| instance.enabled);
     for (name, instance) in &mut list {
         ensure!(
-            identifier(name) && name != "local",
+            identifier(name) && !matches!(name.as_str(), "local" | "provider"),
             "invalid or reserved plugin instance name"
         );
         instance.normalize(name)?;
@@ -633,7 +633,10 @@ impl Approved {
     }
 
     fn summary(&self) -> Result<Value> {
+        let mut review = Vec::new();
+        self.display_review(&mut review)?;
         Ok(json!({
+            "review":String::from_utf8(review)?,
             "name":self.name,"plugin":self.manifest.id,"version":self.manifest.version,"enabled":true,
             "component_sha256":self.manifest.component_sha256,
             "base_url":self.instance.base_url,"repository":self.instance.repository,
@@ -645,46 +648,78 @@ impl Approved {
         }))
     }
 
-    fn approve(&self) -> Result<()> {
-        // Only explicit CLI action or interactive indexing reaches this code.
-        // Never allow a grant via TOML, OpenCode, watch, or library indexing.
+    fn display_review(&self, mut out: impl Write) -> Result<()> {
         let i = &self.instance;
         let m = &self.manifest;
-        eprintln!("Source plugin   {} {} ({})", m.id, m.version, self.name);
-        eprintln!("SHA-256         {}", m.component_sha256);
-        eprintln!("Site            {}", i.base_url);
+        writeln!(
+            out,
+            "Plugin review · {}  /  {} {}",
+            self.name, m.id, m.version
+        )?;
+        writeln!(
+            out,
+            "Approval        {}",
+            if self.granted()? {
+                "approved"
+            } else {
+                "pending"
+            }
+        )?;
+        writeln!(out, "Scope           this user and project only")?;
+        writeln!(out, "SHA-256         {}", m.component_sha256)?;
+        writeln!(out, "Site            {}", i.base_url)?;
         if !i.spaces.is_empty() {
-            eprintln!("Spaces          {}", i.spaces.join(", "));
+            writeln!(out, "Spaces          {}", i.spaces.join(", "))?;
         }
         if i.attachments.enabled {
-            eprintln!(
+            writeln!(
+                out,
                 "Attachments     {} ({} bytes each)",
                 i.attachments.extensions.join(", "),
                 i.attachments.max_bytes
-            );
+            )?;
+        }
+        writeln!(out, "\nNetwork access")?;
+        if !m.permissions.git
+            && !m
+                .permissions
+                .http
+                .iter()
+                .any(|r| !r.attachment || i.attachments.enabled)
+        {
+            writeln!(out, "  None")?;
         }
         if m.permissions.git {
-            eprintln!(
+            writeln!(
+                out,
                 "Git read        {}.wiki.git",
                 i.repository.as_deref().unwrap_or_default()
-            );
+            )?;
         }
         for r in &m.permissions.http {
             if !r.attachment || i.attachments.enabled {
-                eprintln!(
+                writeln!(
+                    out,
                     "HTTP            {} {} (credential {})",
                     r.method,
                     r.path,
                     r.credential.as_deref().unwrap_or("none")
-                );
+                )?;
                 if let Some(query) = &r.query {
-                    eprintln!("  Query         {}", serde_json::to_string(query)?);
+                    writeln!(out, "  Query         {}", serde_json::to_string(query)?)?;
                 } else {
-                    eprintln!("  Query         any parameters");
+                    writeln!(out, "  Query         any parameters")?;
                 }
             }
         }
-        for (slot, source) in &i.credentials {
+        if !m.credentials.is_empty() {
+            writeln!(out, "\nCredentials · applied by Rust")?;
+        }
+        for (slot, spec) in &m.credentials {
+            let Some(source) = i.credentials.get(slot) else {
+                writeln!(out, "  {slot} · unbound (optional)")?;
+                continue;
+            };
             let (kind, label) = match &source.env {
                 Some(env) => ("environment", env.as_str()),
                 None => (
@@ -692,14 +727,29 @@ impl Approved {
                     source.keyring.as_deref().unwrap_or_default(),
                 ),
             };
-            eprintln!("Credential      {slot} via {kind} {label:?}");
+            writeln!(
+                out,
+                "  {slot} · {} · {} · {kind} {label:?}",
+                spec.scheme,
+                if spec.required {
+                    "required"
+                } else {
+                    "optional"
+                }
+            )?;
         }
         if !i.settings.is_empty() {
-            eprintln!(
+            writeln!(
+                out,
                 "Review settings in [plugins.{}.settings] before approving.",
                 self.name
-            );
+            )?;
         }
+        Ok(())
+    }
+
+    fn approve(&self, cfg: &Config) -> Result<()> {
+        self.display_review(io::stderr().lock())?;
         eprint!("Allow these plugin permissions? [y/N] ");
         io::stderr().flush()?;
         let mut reply = String::new();
@@ -707,6 +757,10 @@ impl Approved {
         ensure!(
             matches!(reply.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
             "plugin permissions declined"
+        );
+        ensure!(
+            Self::review(cfg, &self.name)?.digest == self.digest,
+            "plugin changed during review. Inspect it again before approving"
         );
         let dir = self.grant.parent().context("missing grant directory")?;
         fs::create_dir_all(dir)?;
@@ -750,7 +804,7 @@ pub fn prepare(cfg: &Config, interactive: bool) -> Result<()> {
     for name in instances(cfg)?.keys() {
         let review = Approved::review(cfg, name)?;
         if interactive && !review.granted()? {
-            review.approve()?;
+            review.approve(cfg)?;
         }
         review.recheck()?;
         if interactive {
@@ -780,12 +834,33 @@ pub fn credential(cfg: &Config, target: &str) -> Result<Model> {
 }
 
 pub fn manage(cfg: &Config, action: &str, name: Option<&str>, json: bool) -> Result<()> {
+    manage_reviewed(cfg, action, name, json, None)
+}
+
+/// Match a previous interactive review before accepting a separate confirmation.
+pub fn manage_reviewed(
+    cfg: &Config,
+    action: &str,
+    name: Option<&str>,
+    json: bool,
+    expected: Option<&str>,
+) -> Result<()> {
     let output = match action {
         "list" => return inventory::list_plugins(cfg, json),
         "inspect" | "approve" => {
             let plugin = Approved::review(cfg, name.context("expected plugin name")?)?;
             if action == "approve" {
-                plugin.approve()?;
+                ensure!(
+                    expected.is_none_or(|d| d == plugin.digest),
+                    "plugin changed since inspection. Review its permissions again"
+                );
+                plugin.approve(cfg)?;
+                if !json {
+                    println!("Approved {} for this project.", plugin.name);
+                    return Ok(());
+                }
+            } else if !json {
+                return plugin.display_review(io::stdout().lock());
             }
             plugin.summary()?
         }

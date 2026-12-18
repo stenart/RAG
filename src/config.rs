@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::trust::Source;
 
+mod providers;
+pub use providers::{Provider, ProviderKind};
+
 pub const EXAMPLE: &str = include_str!("../rag.example.toml");
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +30,7 @@ pub struct Config {
     pub deduplication: crate::relevance::Deduplication,
     pub cache: crate::cache::CacheSettings,
     pub injection: Injection,
+    pub providers: std::collections::BTreeMap<String, Provider>,
     pub embeddings: Model,
     pub chat: Model,
     pub reranker: Reranker,
@@ -289,7 +293,7 @@ impl Default for Injection {
 
 /// Omission preserves legacy local JSON / byte estimates. Neither explicit
 /// choice ever falls back to an estimate when a tokenizer is unavailable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TokenizerSource {
     Local,
@@ -299,10 +303,17 @@ pub enum TokenizerSource {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Model {
+    pub provider: String,
+    // Effective settings populated only after merging the provider layers.
+    #[serde(skip)]
+    pub provider_kind: ProviderKind,
+    #[serde(skip)]
     pub base_url: String,
     pub model: String,
+    #[serde(skip)]
     pub api_key_env: Option<String>,
     /// Account label for an API key in the OS password store, scoped to base_url.
+    #[serde(skip)]
     pub api_key_keyring: Option<String>,
     pub context_limit: Option<usize>,
     pub tokenizer: Option<PathBuf>,
@@ -312,7 +323,15 @@ pub struct Model {
 }
 
 impl Model {
+    pub fn is_anthropic(&self) -> bool {
+        self.provider_kind == ProviderKind::Anthropic
+    }
+
     pub(crate) fn endpoint_url(&self, section: &str) -> Result<Url> {
+        ensure!(
+            !self.base_url.is_empty() || !matches!(section, "chat" | "embeddings" | "reranker"),
+            "configure {section}.provider with the name of a built-in or custom provider"
+        );
         let url = Url::parse(&self.base_url)
             .with_context(|| format!("configure {section}.base_url with an HTTP(S) URL"))?;
         ensure!(
@@ -337,19 +356,17 @@ impl Model {
         }
         if let Some(name) = &self.api_key_env {
             ensure!(
-                !name.trim().is_empty() && !name.contains(['=', '\0']),
+                !name.is_empty()
+                    && name.trim() == name
+                    && !name.contains('=')
+                    && !name.chars().any(char::is_control),
                 "{section}.api_key_env must be an environment variable name"
             );
         }
         let configured = self.tokenize_endpoint.is_some() || self.tokenize_field.is_some();
         ensure!(
-            section != "chat"
-                || (!configured && self.tokenizer_source != Some(TokenizerSource::Remote)),
-            "remote tokenization is supported for embeddings and reranker only"
-        );
-        ensure!(
-            !configured || self.tokenizer_source.is_some(),
-            "set {section}.tokenizer_source explicitly when configuring a tokenizer endpoint or field"
+            !configured || self.tokenizer_source == Some(TokenizerSource::Remote),
+            "set {section}.tokenizer_source = \"remote\" when configuring a tokenizer endpoint or field"
         );
         if let Some(path) = self.tokenize_endpoint.as_deref() {
             ensure!(
@@ -364,8 +381,12 @@ impl Model {
         }
         if let Some(field) = self.tokenize_field.as_deref() {
             ensure!(
-                matches!(field, "text" | "prompt" | "content" | "input"),
-                "{section}.tokenize_field must be text, prompt, content or input"
+                !self.is_anthropic(),
+                "remove {section}.tokenize_field for Anthropic, which counts structured messages"
+            );
+            ensure!(
+                matches!(field, "text" | "prompt" | "content" | "input" | "messages"),
+                "{section}.tokenize_field must be text, prompt, content, input or messages"
             );
         }
         Ok(())
@@ -421,6 +442,7 @@ impl Default for Config {
             deduplication: Default::default(),
             cache: Default::default(),
             injection: Injection::default(),
+            providers: providers::defaults(),
             embeddings: Model::default(),
             chat: Model::default(),
             reranker: Reranker::default(),
@@ -482,19 +504,6 @@ fn overlay(base: &mut toml::Table, layer: &toml::Table) {
         if let (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) =
             (base.get_mut(name), value)
         {
-            if matches!(
-                name.as_str(),
-                "chat" | "embeddings" | "reranker" | "confluence"
-            ) && ((upper.contains_key("base_url")
-                && upper.get("base_url") != lower.get("base_url"))
-                || upper.contains_key("api_key_env")
-                || upper.contains_key("api_key_keyring"))
-            {
-                // A credential belongs to one endpoint. A more specific layer
-                // can also replace the credential source without selecting both.
-                lower.remove("api_key_env");
-                lower.remove("api_key_keyring");
-            }
             overlay(lower, upper);
         } else {
             // Ordered lists (including roots and exclusions) replace as a unit.
@@ -502,6 +511,8 @@ fn overlay(base: &mut toml::Table, layer: &toml::Table) {
         }
     }
 }
+
+type LayerTables<'a> = Vec<(&'a Source, toml::Table)>;
 
 impl Config {
     /// Merge user defaults with the selected project or an explicit override.
@@ -524,10 +535,37 @@ impl Config {
         &self.sources
     }
 
-    pub(crate) fn parse(sources: &[Source]) -> Result<Self> {
-        let primary = sources.last().context("missing configuration")?;
+    fn draft_sources(layers: &[(PathBuf, String)]) -> Vec<Source> {
+        layers
+            .iter()
+            .map(|(path, raw)| Source {
+                selected: path.clone(),
+                file: path.clone(),
+                raw: raw.clone(),
+            })
+            .collect()
+    }
+
+    /// Validate in-memory drafts in increasing priority order. This does not
+    /// read the listed files or grant trust to any layer.
+    pub fn validate_layers(layers: &[(PathBuf, String)]) -> Result<Self> {
+        Self::parse(&Self::draft_sources(layers))
+    }
+
+    /// Values for the editor, including built-in providers. Paths remain as
+    /// written. Use validate_layers before saving to check cross-field rules.
+    pub fn merged_layers(layers: &[(PathBuf, String)]) -> Result<toml::Table> {
+        Ok(Self::merge(&Self::draft_sources(layers))?.0)
+    }
+
+    fn merge(sources: &[Source]) -> Result<(toml::Table, LayerTables<'_>)> {
+        ensure!(!sources.is_empty(), "missing configuration");
         let mut tables = Vec::new();
         let mut merged = toml::Table::new();
+        merged.insert(
+            "providers".into(),
+            toml::Value::try_from(providers::defaults())?,
+        );
         for source in sources {
             // Do not display whole TOML lines, which can contain credentials.
             let table: toml::Table =
@@ -549,6 +587,9 @@ impl Config {
                         e.message()
                     )
                 })?;
+            providers::prepare_layer(&mut merged, &table).map_err(|error| {
+                anyhow::anyhow!("invalid config {}: {error}", source.file.display())
+            })?;
             // Check the schema of each source, even if a later file would mask
             // an invalid type. Check constraints across fields after merging.
             if sources.len() > 1 {
@@ -582,6 +623,12 @@ impl Config {
             overlay(&mut merged, &table);
             tables.push((source, table));
         }
+        Ok((merged, tables))
+    }
+
+    pub(crate) fn parse(sources: &[Source]) -> Result<Self> {
+        let primary = sources.last().context("missing configuration")?;
+        let (merged, tables) = Self::merge(sources)?;
         let mut cfg = Self::decode(merged, &primary.file)?;
         // Each path belongs to the file which supplied that key. Paths from
         // built-in defaults use the topmost file, including the default root.
@@ -620,6 +667,7 @@ impl Config {
                 resolve(path, section, key)?;
             }
         }
+        cfg.resolve_providers(&tables)?;
         for (name, plugin) in &mut cfg.plugins {
             if let Some(path) = &mut plugin.manifest {
                 let file = tables
@@ -710,9 +758,7 @@ impl Config {
             "reranker.min_score must be finite"
         );
         self.network.validate()?;
-        self.embeddings.validate("embeddings")?;
-        self.reranker.endpoint.validate("reranker")?;
-        self.chat.validate("chat")?;
+        self.validate_models()?;
         for limit in [
             Some(self.context_limit),
             self.embeddings.context_limit,
@@ -796,6 +842,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_preview_and_config_share_the_same_provider_merge() -> Result<()> {
+        let drafts = [
+            (
+                "user/rag.toml".into(),
+                "[providers.shared]\nbase_url = 'https://models.invalid/v1'\napi_key_env = 'SHARED_KEY'\ntokenizer = 'tokens.json'\n[chat]\nprovider = 'shared'".into(),
+            ),
+            (
+                "project/rag.toml".into(),
+                "[providers.shared]\napi_key_keyring = 'office'\n[chat]\nmodel = 'chat-model'".into(),
+            ),
+        ];
+        let preview = Config::merged_layers(&drafts)?;
+        let provider = &preview["providers"]["shared"];
+        assert_eq!(provider["tokenizer"].as_str(), Some("tokens.json"));
+        assert_eq!(provider["api_key_keyring"].as_str(), Some("office"));
+        assert!(provider.get("api_key_env").is_none());
+        let cfg = Config::validate_layers(&drafts)?;
+        assert_eq!(cfg.chat.api_key_keyring.as_deref(), Some("office"));
+        assert!(cfg.chat.api_key_env.is_none());
+        assert_eq!(
+            cfg.chat.tokenizer.as_deref(),
+            Some(Path::new("user/tokens.json"))
+        );
+        assert_eq!(cfg.chat.model, "chat-model");
+        Ok(())
+    }
 
     #[test]
     fn plugin_directory_follows_the_declaring_layer_or_primary_by_default() -> Result<()> {

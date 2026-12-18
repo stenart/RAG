@@ -11,7 +11,7 @@ use reqwest::{
     redirect::Policy,
 };
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{Config, config::Model, credentials};
@@ -41,8 +41,21 @@ pub(crate) struct Endpoint {
     client: Client,
     pub model: String,
     pub section: String,
+    pub anthropic: bool,
     base: Url,
     key: Option<Zeroizing<String>>,
+}
+
+/// Share one representation across local accounting, count_tokens and Messages.
+pub(crate) fn anthropic_conversation(messages: &Value) -> Result<Value> {
+    let Some((first, rest)) = messages.as_array().and_then(|list| list.split_first()) else {
+        anyhow::bail!("missing chat messages");
+    };
+    ensure!(
+        first["role"] == "system" && first["content"].is_string() && !rest.is_empty(),
+        "expected system instructions and chat messages"
+    );
+    Ok(json!({"system": first["content"], "messages": rest}))
 }
 
 pub(crate) fn client(settings: &Config, direct: bool) -> Result<Client> {
@@ -86,6 +99,7 @@ impl Endpoint {
             client,
             model: cfg.model.clone(),
             section: section.to_owned(),
+            anthropic: cfg.is_anthropic(),
             base: url,
             key,
         })
@@ -95,9 +109,18 @@ impl Endpoint {
         self.base.path().trim_end_matches('/')
     }
 
+    pub fn anthropic_input(&self, messages: &Value) -> Result<Value> {
+        let mut input = anthropic_conversation(messages)?;
+        input["model"] = json!(self.model);
+        Ok(input)
+    }
+
     /// Partition cache lookups across authenticated clients. Only a combined
     /// request digest reaches disk, never the credential or its standalone hash.
     pub(crate) fn scope_key(&self, hasher: &mut blake3::Hasher) {
+        if self.anthropic {
+            hasher.update(b"anthropic-messages-v1");
+        }
         if let Some(key) = &self.key {
             hasher.update(blake3::hash(key.as_bytes()).as_bytes());
         }
@@ -118,7 +141,15 @@ impl Endpoint {
             url.set_path(&format!("{}/{route}", self.base_path()));
         }
         let mut req = self.client.post(url).json(body);
-        if let Some(key) = &self.key {
+        if self.anthropic {
+            req = req.header("anthropic-version", "2023-06-01");
+            if let Some(key) = &self.key {
+                let mut value = reqwest::header::HeaderValue::from_bytes(key.as_bytes())
+                    .context("invalid Anthropic API key")?;
+                value.set_sensitive(true);
+                req = req.header("x-api-key", value);
+            }
+        } else if let Some(key) = &self.key {
             req = req.bearer_auth(key.as_str());
         }
         // Only record fixed operation names. The route for a remote tokenizer

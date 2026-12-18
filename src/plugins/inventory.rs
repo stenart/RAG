@@ -158,6 +158,13 @@ pub fn list_credentials(cfg: &Config, json: bool) -> Result<()> {
         Target::new("chat", &cfg.chat, None),
         Target::new("reranker", &cfg.reranker.endpoint, None),
     ];
+    for id in cfg.providers.keys() {
+        targets.push(Target::new(
+            &format!("provider.{id}"),
+            &cfg.provider_model(id)?,
+            None,
+        ));
+    }
     if !cfg.plugins.contains_key("confluence") && !cfg.confluence.base_url.is_empty() {
         targets.push(Target::new(
             "confluence",

@@ -1,4 +1,4 @@
-//! Text tokenization for retrieval models. OpenCode prompt fitting stays local.
+//! Text and structured chat tokenization. OpenCode prompt fitting stays local.
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -123,11 +123,17 @@ fn integer(value: &Value) -> Result<usize> {
 
 fn parse_reply(reply: &Value, text: &str) -> Result<(usize, Option<usize>)> {
     ensure!(
-        reply["error"].is_null() && reply["truncated"] != true,
+        reply["error"].is_null() && (reply["truncated"].is_null() || reply["truncated"] == false),
         "tokenize returned an error or truncated the text"
     );
     let mut count = None;
-    for name in ["count", "token_count", "num_tokens", "tokens"] {
+    for name in [
+        "count",
+        "token_count",
+        "num_tokens",
+        "tokens",
+        "input_tokens",
+    ] {
         let Some(value) = reply.get(name) else {
             continue;
         };
@@ -165,10 +171,13 @@ fn parse_reply(reply: &Value, text: &str) -> Result<(usize, Option<usize>)> {
 impl RemoteTokenizer {
     pub fn new(endpoint: Arc<Endpoint>, cfg: &Model, cache: Option<Rc<Cache>>) -> Self {
         Self {
-            path: cfg
-                .tokenize_endpoint
-                .clone()
-                .unwrap_or_else(|| default_path(endpoint.base_path())),
+            path: cfg.tokenize_endpoint.clone().unwrap_or_else(|| {
+                if endpoint.anthropic {
+                    "messages/count_tokens".into()
+                } else {
+                    default_path(endpoint.base_path())
+                }
+            }),
             field: RefCell::new(cfg.tokenize_field.clone()),
             endpoint,
             cache,
@@ -181,7 +190,37 @@ impl RemoteTokenizer {
         self.max_model_len.get()
     }
 
+    /// A structured count includes the provider's chat template, so the
+    /// generic framing estimate for serialized text must not be added again.
+    pub fn structured_chat(&self, messages: &Value) -> Result<Option<usize>> {
+        let body = if self.endpoint.anthropic {
+            self.endpoint.anthropic_input(messages)?
+        } else if self.field.borrow().as_deref() == Some("messages") {
+            json!({"model": self.endpoint.model, "messages": messages})
+        } else {
+            return Ok(None);
+        };
+        let input = body.to_string();
+        let count = self.cached_count(&input, || {
+            let reply: Value = self.endpoint.send(&self.path, &body)?;
+            ensure!(
+                !self.endpoint.anthropic || reply.get("input_tokens").is_some(),
+                "count_tokens returned no input_tokens"
+            );
+            parse_reply(&reply, &input).context("invalid chat token count")
+        })?;
+        Ok(Some(count))
+    }
+
     pub fn count(&self, text: &str) -> Result<usize> {
+        self.cached_count(text, || self.fetch(text))
+    }
+
+    fn cached_count(
+        &self,
+        text: &str,
+        fetch: impl FnOnce() -> Result<(usize, Option<usize>)>,
+    ) -> Result<usize> {
         let key = blake3::hash(text.as_bytes());
         if let Some(&n) = self.counts.borrow().get(&key) {
             return Ok(n);
@@ -191,7 +230,7 @@ impl RemoteTokenizer {
         {
             cached
         } else {
-            let reply = self.fetch(text)?;
+            let reply = fetch()?;
             if let Some(cache) = &self.cache {
                 cache.save_tokens(text, reply.0, reply.1)?;
             }

@@ -229,16 +229,29 @@ fn rejects_mistyped_or_dangerous_settings_and_foreign_databases() -> Result<()> 
         "[chunking]\nsize=10\noverlap=10",
         "[retrieval]\ntop_k=0",
         "embedding_batch_size=0",
-        "[embeddings]\ntokenizer_source='unknown'",
-        "[chat]\ntokenizer_source='remote'",
-        "[reranker]\ntokenizer_source='remote'\ntokenize_field='model'",
-        "[embeddings]\ntokenizer_source='remote'\ntokenize_endpoint='https://other.example/tokenize'",
-        "[reranker]\ntokenizer_source='remote'\ntokenize_endpoint='//other.example/tokenize'",
-        "[embeddings]\ntokenizer_source='remote'\ntokenize_endpoint='/tokenize?key=unsafe'",
-        "[embeddings]\ntokenize_endpoint='/v1/tokenize'",
+        "[chat]\nmodel='unbound'",
+        "[chat]\nprovider='openai'\ntokenizer_source='remote'",
     ] {
         fs::write(&cfg, invalid)?;
         assert!(Rag::open(&cfg).is_err(), "{invalid}");
+    }
+    for role in ["chat", "embeddings", "reranker"] {
+        let model = format!(
+            "[providers.mock]\nbase_url='https://models.invalid/v1'\n[{role}]\nprovider='mock'\nmodel='test'"
+        );
+        fs::write(&cfg, format!("{model}\ntokenizer_source='remote'"))?;
+        Rag::open(&cfg)?;
+        for invalid in [
+            "tokenizer_source='unknown'",
+            "tokenizer_source='remote'\ntokenize_field='model'",
+            "tokenizer_source='remote'\ntokenize_endpoint='https://other.example/tokenize'",
+            "tokenizer_source='remote'\ntokenize_endpoint='//other.example/tokenize'",
+            "tokenizer_source='remote'\ntokenize_endpoint='/tokenize?key=unsafe'",
+            "tokenize_endpoint='/v1/tokenize'",
+        ] {
+            fs::write(&cfg, format!("{model}\n{invalid}"))?;
+            assert!(Rag::open(&cfg).is_err(), "{role} {invalid}");
+        }
     }
     let db = rusqlite::Connection::open(dir.path().join("important.db"))?;
     db.execute_batch("CREATE TABLE files(value TEXT); INSERT INTO files VALUES ('protected');")?;

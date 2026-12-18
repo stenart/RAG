@@ -57,9 +57,11 @@ timeout_seconds=5
 roots=["input.md"]
 [retrieval]
 mode="vector"
-[embeddings]
-model="demo"
+[providers.vectors]
 base_url="{origin}/v1"
+[embeddings]
+provider="vectors"
+model="demo"
 tokenizer_source="remote"
 {network}
 "#

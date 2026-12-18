@@ -1,8 +1,10 @@
 # Building and publishing Windows releases
 
-Publishing a release or prerelease on GitHub starts the [Windows release workflow](../.github/workflows/windows-release.yml). It checks out the released commit and builds on a Windows x64 runner with the stable MSVC toolchain. Only the final upload job has write access to the release. A manual run from the Actions tab creates a downloadable workflow artifact and leaves releases unchanged.
+Publishing a release or prerelease on GitHub starts [Release published](../.github/workflows/release-published.yml). This records the release ID and commit. Once it succeeds, the [Windows release workflow](../.github/workflows/windows-release.yml) runs from the default branch. Ordinary commits, tag pushes, drafts and manual dispatches trigger no builds.
 
-The workflow extracts the finished ZIP, validates the executable architecture and each component's SHA-256 digest, and runs the packaged CLI to verify that it discovers all three plugins. The release asset is named `rust-rag-windows-x86_64.zip`.
+The workflow checks the event type, repository, marker workflow, published release and current tag commit before checking out the exact release SHA on Windows x64. It extracts the ZIP, validates the executable architecture and each component's SHA-256, runs `config generate --check` against the shipped example and verifies that the packaged CLI discovers all three plugins.
+
+Only the separate Linux upload job has write access. It rechecks the release and tag, attaches `rust-rag-windows-x86_64.zip`, downloads the asset and verifies byte equality. To recover from a transient failure, rerun the failed jobs in Actions. An existing asset with identical bytes passes verification. A mismatch fails without replacing the existing asset.
 
 ```text
 rust-rag.exe
@@ -30,12 +32,23 @@ python scripts/package-windows.py target/dist target/rust-rag-windows-x86_64.zip
 
 Choose a fresh or empty output directory. The build script also works on other native hosts for a local executable and plugins. The packaging step requires a Windows x64 executable. Both the CLI and plugins are compiled locally. Allow space for the vendored sources, compiler outputs and LLVM profile data in the temporary directory.
 
+## Cache behavior
+
+GitHub isolates caches created on different tags. Running the build workflow from the default branch allows releases to reuse caches across tags. Every build still checks out the verified release commit. GitHub may evict inactive entries, in which case the corresponding steps run again.
+
+- Cargo downloads and versioned vendored sources use both lockfiles. The native instrumentation pass, profile-use pass and WASM builds use separate Cargo target directories. Keys include the Rust and Cargo versions, MSVC and Windows SDK versions, profile overrides and build script.
+- Checksummed outputs are reused independently for the CLI and each plugin. Native sources, embedded resources and training inputs invalidate the CLI. A change to one plugin's Rust code or manifest rebuilds that plugin. Shared SDK or interface changes invalidate all consumers.
+- A training-only change can reuse the instrumented binary. Every training run starts with an empty profile directory. The merged profile digest goes in the compiler flags to prevent reusing code optimized with a different profile.
+- A complete hit skips vendoring, compilation and training. Packaging and verification run every time, so a README edit reaches the ZIP without a rebuild. Cache paths exclude credentials, local configuration and profiling data.
+
+For local reuse, pass `--cache-dir target/release-cache` to the build script. Use a dedicated trusted directory outside the output directory, with one builder at a time. Set `RAG_NATIVE_TOOLS` to a new identifier after changing the local native compiler or SDK. Without `--cache-dir`, the build uses a fresh temporary directory. Run `python -B -m unittest discover -s scripts` to check cache invalidation and ZIP integrity.
+
 ## How optimization works
 
-1. Cargo vendors the dependencies pinned by both lockfiles into a temporary directory. If the crates are already cached, set `CARGO_NET_OFFLINE=true` to work entirely offline. Subsequent builds use only these sources with network access disabled in Cargo.
+1. Cargo vendors the dependencies pinned by both lockfiles into the build directory. If the crates are already cached, set `CARGO_NET_OFFLINE=true` to work entirely offline. Subsequent builds use only these sources with network access disabled in Cargo.
 2. The script compiles the CLI and target dependencies with `--profile optimized` and LLVM instrumentation. The profile uses optimization level 3, fat LTO, one codegen unit and no incremental compilation.
 3. [Training](../scripts/train_pgo.py) runs the instrumented executable against local fixtures and generated documents. It exercises document extraction, tokenization, incremental indexing, snapshots, lexical search and context fitting without credentials or network requests.
 4. The toolchain's own `llvm-profdata` merges the measurements. The script rebuilds the CLI using that profile. Missing training data or a failed build stops packaging.
 5. The plugin builder compiles and composes the WASM guests with their own optimized profile and generates matching manifests. Host PGO data applies only to native code. Each plugin remains an independent package.
 
-Running `cargo build --profile optimized --features plugins --locked` directly performs a single fat-LTO build. Use the script for vendoring and both PGO passes. To rebuild only the optimized plugins, run `cargo run --locked --manifest-path plugins/Cargo.toml -- --optimized --output-dir target/dist/plugins`.
+Running `cargo build --profile optimized --features plugins --locked` directly performs a single fat-LTO build. Use the script for vendoring and both PGO passes. To rebuild only the optimized plugins, run `cargo run --locked --manifest-path plugins/Cargo.toml -- --optimized --output-dir target/dist/plugins`. Append `--plugin confluence` to select one package, or repeat `--plugin` to select several.

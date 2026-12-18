@@ -168,14 +168,19 @@ mod tests {
         let roaming = write(
             "roaming",
             r#"
+[providers.lan]
+base_url = "https://service.invalid/v1"
 [embeddings]
+provider = "lan"
 model = "shared"
 tokenizer = "embedding.json"
 [reranker]
+provider = "lan"
 model = "rank"
 tokenizer_source = "remote"
 tokenize_endpoint = "/tokenize"
 [chat]
+provider = "lan"
 model = "roaming"
 "#,
         )?;

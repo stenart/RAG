@@ -35,6 +35,7 @@ mod rerank;
 mod runtime;
 mod scan;
 mod search;
+pub mod settings;
 mod store;
 mod tokenize;
 pub mod trust;

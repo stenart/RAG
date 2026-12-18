@@ -161,7 +161,20 @@ fn cosine_filter_precedes_hybrid_fusion_and_allows_lexical_matches() -> Result<(
             fs::write(root.join("b.md"), "semantic")?;
             fs::write(root.join("c.md"), "unrelated")?;
             let settings = format!(
-                "timeout_seconds=5\n[network]\nproxy='direct'\n[embeddings]\nbase_url='{url}'\nmodel='test'\n[injection]\nstop_words=[]\n[retrieval]\nmode='vector'"
+                r#"
+timeout_seconds = 5
+[network]
+proxy = 'direct'
+[providers.mock]
+base_url = '{url}'
+[embeddings]
+provider = 'mock'
+model = 'test'
+[injection]
+stop_words = []
+[retrieval]
+mode = 'vector'
+"#
             );
             let rag = project(root, &settings)?;
             rag.index(Default::default())?;
@@ -205,7 +218,19 @@ fn rerank_distinct_candidates_then_prefer_best_near_duplicate_and_filter_tail() 
             let root = dir.path();
             write_copies(root)?;
             let settings = format!(
-                "timeout_seconds=5\n[network]\nproxy='direct'\n[reranker]\nenabled=true\nbase_url='{url}'\nmodel='test'\ncandidates=3\ntop_k=2"
+                r#"
+timeout_seconds = 5
+[network]
+proxy = 'direct'
+[providers.mock]
+base_url = '{url}'
+[reranker]
+provider = 'mock'
+enabled = true
+model = 'test'
+candidates = 3
+top_k = 2
+"#
             );
             let rag = project(root, &settings)?;
             rag.index(Default::default())?;

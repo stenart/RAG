@@ -1,4 +1,4 @@
-//! Obtain a model's bearer key only when building that model's client.
+//! Obtain a provider's API key only when building a client or checking credentials.
 //! The CLI can manage platform entries, but never displays their contents.
 use std::{env, sync::Arc};
 
@@ -69,7 +69,7 @@ pub(crate) fn loopback(url: &Url) -> bool {
 fn store_error(error: Error) -> anyhow::Error {
     match error {
         Error::NoEntry => anyhow!(
-            "no matching key in the OS password store. Run rust-rag credential set for this model"
+            "no matching key in the OS password store. Find the target with rust-rag credential list, then run rust-rag credential set <target>"
         ),
         Error::Ambiguous(_) => anyhow!(
             "multiple matching OS credentials. Resolve the duplicate entries in your password manager"
@@ -85,7 +85,7 @@ fn store_error(error: Error) -> anyhow::Error {
 fn validate_key(key: &str) -> Result<()> {
     ensure!(
         !key.is_empty() && key.bytes().all(|byte| byte.is_ascii_graphic()),
-        "expected a nonempty, single-line bearer key without whitespace"
+        "expected a nonempty, single-line API key without whitespace"
     );
     Ok(())
 }
@@ -103,10 +103,16 @@ impl StoredKey {
     }
 
     fn account<'a>(model: &'a Model, section: &str, url: &Url) -> Result<&'a str> {
-        let account = model
-            .api_key_keyring
-            .as_deref()
-            .with_context(|| format!("set {section}.api_key_keyring to an account label first"))?;
+        let account = model.api_key_keyring.as_deref().with_context(|| {
+            if model.provider.is_empty() {
+                format!("configure a keyring account for {section} first")
+            } else {
+                format!(
+                    "set providers.{0}.api_key_keyring to an account label first and remove any explicit providers.{0}.api_key_env",
+                    model.provider
+                )
+            }
+        })?;
         ensure!(
             model.api_key_env.is_none(),
             "configure only one API key source"
@@ -175,7 +181,14 @@ pub(crate) fn resolve(
         return Ok(None);
     };
     let key = Zeroizing::new(env::var(name).ok().with_context(|| {
-        format!("set {name} or remove {section}.api_key_env for an unauthenticated server")
+        if model.provider.is_empty() {
+            format!("set the {name} environment variable for {section}")
+        } else {
+            format!(
+                "set {name} for providers.{0}.api_key_env or configure providers.{0}.api_key_keyring instead",
+                model.provider
+            )
+        }
     })?);
     validate_key(&key).with_context(|| format!("invalid key in {name}"))?;
     Ok(Some(key))
@@ -184,6 +197,26 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_errors_identify_the_provider_instead_of_inline_model_settings() -> Result<()> {
+        let mut model = crate::Config::default().provider_model("claude")?;
+        model.api_key_env = Some("RUST_RAG_TEST_MISSING_PROVIDER_KEY_4B8F711".into());
+        let url = model.endpoint_url("chat")?;
+        let missing = resolve(&model, "chat", &url).unwrap_err().to_string();
+        assert!(missing.contains("providers.claude.api_key_env"));
+        assert!(!missing.contains("chat.api_key_env"));
+        assert!(!missing.contains("unauthenticated"));
+        for target in ["provider.claude", "chat"] {
+            let error = StoredKey::check_target(&model, target).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("providers.claude.api_key_keyring")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn stored_key_lifecycle_validates_before_replacing() -> Result<()> {

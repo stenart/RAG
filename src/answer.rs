@@ -116,14 +116,14 @@ pub(crate) fn messages(
         verify: verify.then_some(mode),
         compact: false,
     };
-    let limit = window.limit();
     // Leave room for evidence even with a small window or conservative byte counting.
     let mut overhead = prompt.build(&[]).cost(window)?;
-    if overhead > limit / 2 {
+    if overhead > window.input_limit() / 2 {
         prompt.system = instructions(mode, true);
         prompt.compact = true;
         overhead = prompt.build(&[]).cost(window)?;
     }
+    let limit = window.input_limit();
     ensure!(
         overhead < limit,
         "chat context limit exceeded: cannot fit the question and any evidence"

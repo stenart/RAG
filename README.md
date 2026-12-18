@@ -8,7 +8,11 @@ See the [project roadmap](roadmap.md) for planned work, linked issues, and compl
 
 ## Try it locally
 
-**Version 0.6.0** adds [project trust](#project-trust), [diagnostics](#diagnostics), an [optional model cache](#persistent-model-cache), and [adaptive retrieval and deduplication](#adaptive-retrieval-and-deduplication). When upgrading, replace both the CLI and the OpenCode plugin. Review and approve any automatically discovered project config with `rust-rag trust grant`.
+**Version 0.6.1** adds an [interactive terminal interface](docs/tui.md), [shared model providers](docs/providers.md) and remote chat token counting. Upgrade the CLI and OpenCode adapter together. **Existing model configs require a manual change.** Move URLs and credentials into named providers in every config layer, set each model's `provider`, then validate and review project trust again.
+
+Run `rust-rag` with no arguments in a terminal to start the TUI. Use `rust-rag --config path/to/rag.toml tui` to choose a file. You can edit settings in forms or TOML, inspect the merged settings and review a diff before saving. Commands and piped input still work in scripts.
+
+The editor and [annotated reference](rag.example.toml) share one settings catalog. Print a clean template with `rust-rag config generate`, create a new file with `rust-rag config generate --output sample.toml`, or check the repository copy with `rust-rag config generate --check`. The generator ignores your configuration and never reads credentials.
 
 ### Windows releases
 
@@ -168,10 +172,10 @@ Next, Rust RAG applies one project file. It checks `--config PATH` (or `-c PATH`
 
 * Later files override individual keys. Tables merge recursively. Arrays such as `paths.roots` and `files.exclude` replace the earlier list in full.
 * A relative path uses the directory of the file that defines that key. Built-in path defaults use the primary file's directory. CLI and environment path overrides still apply last.
-* Changing a model's `base_url` clears its inherited credential settings. Set `api_key_env` or `api_key_keyring` alongside the new URL if needed. Selecting one credential source replaces the other.
+* Changing a provider's `base_url` or protocol clears its inherited credential settings. Set `api_key_env` or `api_key_keyring` alongside the new URL if needed. Selecting one credential source replaces the other.
 * To use only the highest-priority file, set `RUST_RAG_MERGE_CONFIG=0` in the environment. The switch also accepts `false`, `off` or `no`. Unset it to restore merging. In PowerShell, use `$env:RUST_RAG_MERGE_CONFIG = "0"` and restart OpenCode from that shell.
 
-**Inheriting a chat model.** Keep `[chat]` with your `model`, `base_url` and credential settings in the user config. This project file keeps the index local and inherits the user model for `ask` and `rag_ask`.
+**Inheriting a chat model.** Keep `[chat]` with your `model` and `provider`, plus any custom `[providers.NAME]` settings, in the user config. This project file keeps the index local and inherits the user model for `ask` and `rag_ask`.
 
 ```toml
 [paths]
@@ -185,7 +189,7 @@ If your project already contains sample values from `rust-rag init`, remove any 
 
 ### Project trust
 
-**Upgrading from 0.5.0** requires the 0.6.0 CLI and plugin together. Review all active files before granting project access. Check the roots, exclusions, database and cache destinations, tokenizers, model URLs, proxy and credential names. Existing indexes remain usable when the indexing settings are unchanged.
+**Upgrading from 0.5.0** requires the current CLI and plugin together. Review all active files before granting project access. Check the roots, exclusions, database and cache destinations, tokenizers, model URLs, proxy and credential names. Existing indexes remain usable when the indexing settings are unchanged.
 
 ```sh
 rust-rag --json config-path
@@ -361,25 +365,27 @@ Run `rust-rag plugins approve project-wiki` and, for the keyring binding, `rust-
 
 ## Configure remote models
 
-Edit these sections of `rag.toml` with the actual base URLs and model IDs your servers provide. Each base URL includes the version prefix, if required. The two endpoints and credentials may be different.
+Set the server URL and credential source once per provider. The built-in `openai` and `claude` providers use `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` respectively. Claude supports native Messages for chat, verification and chat reranking. Use an embedding provider for vector retrieval. See the [provider and migration guide](docs/providers.md).
 
 ```toml
 [retrieval]
 mode = "hybrid"
 top_k = 5
 
-[embeddings]
+[providers.work]
 base_url = "https://models.example.org/v1"
+api_key_env = "RUST_RAG_API_KEY"
+
+[embeddings]
+provider = "work"
 model = "text-embedding-3-small"
-api_key_env = "RUST_RAG_EMBED_KEY"
 
 [chat]
-base_url = "https://models.example.org/v1"
+provider = "work"
 model = "gpt-4o-mini"
-api_key_env = "RUST_RAG_CHAT_KEY"
 ```
 
-Supply the named environment variables to the CLI and OpenCode through your shell or secret manager. The HTTP client uses bearer authentication. For a desktop login, you can also use the [OS password store](#os-password-store). Use HTTPS for remote services. The client does not follow redirects. Set the top-level `timeout_seconds` (default 90) and `embedding_batch_size` (default 16) before the first TOML section.
+Supply the named environment variable to the CLI and OpenCode through your shell or secret manager. For a desktop login, you can also use the [OS password store](#os-password-store). Use HTTPS for remote services. The client does not follow redirects. Set the top-level `timeout_seconds` (default 90) and `embedding_batch_size` (default 16) before the first TOML section.
 
 ```sh
 rust-rag index --dry-run
@@ -427,7 +433,7 @@ In lexical and hybrid retrieval, `ask` filters common English question words and
 
 To reduce unrelated context, `ask.min_lexical_ratio` drops partial keyword matches scoring below a fraction of the best raw BM25 score. The default `0.001` drops matches below 0.1% of the best score. Set it to `0` to retain weak matches or increase it up to `1` for stricter filtering. A configured reranker gets the full candidate pool. This setting leaves vector scores and manual `search` unchanged.
 
-With matches, `ask` makes one non-streaming request to `/chat/completions` by default. It quotes each passage as untrusted text and places your full question last. When space permits, each passage has a file label, line range and any page or sheet information. The CLI resolves file labels to paths locally. Paths already in your question or document text are still sent. With no matches, `ask` skips chat and reports that it found no evidence.
+With matches, `ask` makes one non-streaming generation request to `/chat/completions` or Anthropic `/messages` by default. It quotes each passage as untrusted text and places your full question last. When space permits, each passage has a file label, line range and any page or sheet information. The CLI resolves file labels to paths locally. Paths already in your question or document text are still sent. With no matches, `ask` skips chat and reports that it found no evidence.
 
 ### Optional answer verification
 
@@ -450,7 +456,7 @@ Rust checks that each supporting quote occurs in the designated passage and that
 | `insufficient` | The reviewer could not establish the answer. The CLI withholds the draft and returns a short message. |
 | `no_matches` | Retrieval found no passages. Both chat requests were skipped. |
 
-The review request uses OpenAI JSON mode by default. If your server rejects `response_format`, set `verify_json_mode = false` under `[ask]`. The reviewer must still return a valid JSON verdict. Run `rust-rag doctor --online` with `ask.verify = true` to exercise both calls with synthetic data.
+The review request uses JSON mode by default on OpenAI-compatible servers. Native Claude uses a prompted JSON verdict. If your server rejects `response_format`, set `verify_json_mode = false` under `[ask]`. The reviewer must still return a valid JSON verdict. Run `rust-rag doctor --online` with `ask.verify = true` to exercise both calls with synthetic data.
 
 If the review fails, returns invalid evidence or exceeds the context window, `ask` exits with an error and withholds the draft. For an oversized review, try fewer excerpts with `-k` or ask for a shorter answer. The OpenCode [`rag_ask` tool](opencode/README.md#manual-tools) accepts a per-call `verify` boolean. Automatic context injection is independent of this setting.
 
@@ -473,13 +479,16 @@ For a local inference server, you can add `localhost,127.0.0.1,::1` to `NO_PROXY
 
 ### OS password store
 
-Choose independently in `[embeddings]`, `[reranker]` and `[chat]`. Keep `api_key_env` for existing environment-based credentials, use `api_key_keyring` for OS storage, or omit both for an unauthenticated service. Specifying both in one section is an error.
+Choose once per provider. Keep `api_key_env` for existing environment-based credentials, use `api_key_keyring` for OS storage, or omit both for an unauthenticated service. Specifying both in one section is an error.
 
 ```toml
-[embeddings]
+[providers.work]
 base_url = "https://models.example.org/v1"
+api_key_keyring = "work-models"  # account label only
+
+[embeddings]
+provider = "work"
 model = "embedding-model"
-api_key_keyring = "work-embeddings"  # account label only
 tokenizer_source = "remote"
 ```
 
@@ -488,11 +497,11 @@ Run `rust-rag credential` or `rust-rag credential list` to see model and plugin 
 ```sh
 rust-rag --json config-path
 rust-rag credential list
-rust-rag credential set embeddings
-rust-rag credential check embeddings
+rust-rag credential set provider.work
+rust-rag credential check provider.work
 ```
 
-Replace `embeddings` with `reranker`, `chat` or a plugin credential named `<instance>.<slot>`, such as `company-wiki.pat`. The original Confluence instance also accepts `confluence`. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
+Model names `embeddings`, `reranker` and `chat` are aliases for the selected provider. You can also use a plugin credential named `<instance>.<slot>`, such as `company-wiki.pat`. The original Confluence instance also accepts `confluence`. Run `set` again to rotate a key. For automation, pipe a secret manager's output into `rust-rag credential set embeddings --stdin`. The CLI accepts no key argument. `check` verifies local readability without showing the key or testing it against the server. To remove an entry, use `rust-rag credential delete embeddings`.
 
 | Platform | Provider |
 | --- | --- |
@@ -502,34 +511,40 @@ Replace `embeddings` with `reranker`, `chat` or a plugin credential named `<inst
 
 Entries are scoped to the account label and normalized API base URL, including its path. Two models using the same label and base URL share a key. Deleting or rotating that key affects both. Use different labels for separate credentials. When migrating endpoints, delete the old entry while the old URL is still selected if you no longer need it.
 
-The Rust client reads keys only for the selected model and reuses its bearer credentials for that model's tokenizer. Stored keys require HTTPS except on loopback, where plaintext requests using stored keys bypass proxies. A locked, missing or unsupported store stops that model call. Rust RAG never saves the API key to TOML, SQLite or a fallback password file. For headless environments without an unlocked store, select `api_key_env` explicitly. OS protection depends on your login session and the provider's access policies. Only use trusted configurations and executables.
+The Rust client reads keys only for the selected model and reuses its provider credentials for that model's tokenizer. Stored keys require HTTPS except on loopback, where plaintext requests using stored keys bypass proxies. A locked, missing or unsupported store stops that model call. Rust RAG never saves the API key to TOML, SQLite or a fallback password file. For headless environments without an unlocked store, select `api_key_env` explicitly. OS protection depends on your login session and the provider's access policies. Only use trusted configurations and executables.
 
-## Tokenization for embeddings and reranking
+## Tokenization for embeddings, chat and reranking
 
-Choose a counter independently in `[embeddings]` and `[reranker]`. This example sends embedding inputs to the embedding model's tokenizer and measures reranking inputs locally. Edit the existing sections in `rag.toml`.
+Choose a counter independently in `[embeddings]`, `[chat]` and `[reranker]`, or share defaults on the provider. This example sends embedding inputs to the embedding model's tokenizer and measures reranking inputs locally. Edit the existing sections in `rag.toml`.
 
 ```toml
 [retrieval]
 mode = "hybrid"
 
-[embeddings]
+[providers.embed]
 base_url = "https://embed.example.org/v1"
+
+[providers.rank]
+base_url = "https://rank.example.org/v1"
+
+[embeddings]
+provider = "embed"
 model = "embedding-model"
 tokenizer_source = "remote"
 context_limit = 8192
 
 [reranker]
 enabled = true
-base_url = "https://rank.example.org/v1"
+provider = "rank"
 model = "ranking-model"
 tokenizer_source = "local"
 tokenizer = "models/ranking/tokenizer.json"
 context_limit = 4096
 ```
 
-* **Remote** sends a POST to `/v1/tokenize` using the section's model ID, host, bearer credentials and request timeout. Use `tokenizer_source = "remote"` in either or both sections. This takes precedence over any local file for that model's request counts.
-* **Local** uses the section's Hugging Face `tokenizer` file or, if omitted, `paths.tokenizer`. Set `tokenizer_source = "local"` to require a file. Paths are relative to the TOML file. The embedding and reranking requests still go to their respective servers.
-* **Unset** preserves existing behavior. Rust tries the model-specific JSON, then the shared JSON if no model file was specified. With neither file configured, it estimates using UTF-8 bytes plus framing. An invalid configured file raises an error.
+* **Remote** uses the selected provider for tokenization. Compatible servers typically expose `/v1/tokenize`. Native Claude uses `/v1/messages/count_tokens`. Use local counting for the built-in OpenAI provider. See [chat templates and remote counting](docs/providers.md).
+* **Local** uses the section's Hugging Face `tokenizer` file or, if omitted, `paths.tokenizer`. Set `tokenizer_source = "local"` to require a file. Paths are relative to the TOML file. The model requests still go to their respective servers.
+* **Unset** preserves existing behavior. After applying provider defaults, Rust tries the model-specific JSON, then the shared JSON if no model file was specified. With neither file configured, it estimates using UTF-8 bytes plus framing. An invalid configured file raises an error.
 
 ### Tokenizer API
 
@@ -537,7 +552,7 @@ The default body is `{"model":"embedding-model","text":"Which branch ships?"}`. 
 
 Tokenization is a provider extension. With a base of `https://host/proxy/v1`, the default route is `https://host/proxy/v1/tokenize`. A bare host also gets `/v1/tokenize`. An explicit `tokenize_endpoint` is an absolute path on the same host, including any proxy prefix.
 
-**vLLM** expects a raw string in `prompt`. For [native vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/tokenize/api_router.py), put the following settings inside each existing `[embeddings]` or `[reranker]` section that uses it. Keep the model ID and OpenAI-compatible base URL in that section.
+**vLLM** expects a raw string in `prompt`. For [native vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/tokenize/api_router.py), put the following settings inside each existing `[embeddings]` or `[reranker]` section that uses it. Keep the model ID and provider reference in that section. For chat templates, set `tokenize_field = "messages"` on a compatible server.
 
 ```toml
 tokenizer_source = "remote"
@@ -549,13 +564,13 @@ If a gateway exposes `/v1/tokenize`, keep its path and set `tokenize_field = "pr
 
 When `tokenize_field` is omitted, Rust RAG starts with `prompt` for `/tokenize` and `text` elsewhere. If an HTTP 422 validation response clearly identifies one missing field (`prompt`, `text`, `input` or `content`), it retries once on the same route and remembers the working field for that model during the operation. Explicit fields stay fixed. Ambiguous failures stop the request. Token counts and reported context limits are checked after a retry as usual.
 
-**What leaves your machine.** Remote counting sends each input to the tokenizer before the model call, including text that may turn out to be too long. Native reranking counts queries and candidate documents separately. Chat reranking sends the serialized scoring messages. Fitting a long document may require several tokenizer calls for shorter prefixes. Rust reuses recent counts within the operation. Only the opt-in [persistent cache](#persistent-model-cache) retains counts across operations. Neither the OpenCode conversation nor the `ask` generation prompt is sent to these tokenizers.
+**What leaves your machine.** Remote counting sends each input to the tokenizer before the model call, including text that may turn out to be too long. Native reranking counts queries and candidate documents separately. Chat reranking sends the serialized scoring messages. Fitting a long document may require several tokenizer calls for shorter prefixes. Rust reuses recent counts within the operation. Only the opt-in [persistent cache](#persistent-model-cache) retains counts across operations. Remote chat counting can send the full `ask` prompt, passages and verification draft to the selected provider. OpenCode fitting remains local.
 
 Changing just the request counter requires no reindexing. Document splitting still uses `paths.tokenizer` or Unicode characters. Changing that shared file affects the index. Use `injection.tokenizer` to size the OpenCode conversation locally.
 
 ## One context window per model
 
-Set `context_limit` to the window your API advertises, in tokens. Put it **before the first TOML section**. The default is 32,768. A remote tokenizer can lower this value by reporting a smaller window. You can override it for each model that has a different window. There are no separate API input or output quotas, fixed reply reservations, or generated-token caps in Rust RAG's requests.
+Set `context_limit` to the window your API advertises, in tokens. Put it **before the first TOML section**. The default is 32,768. A remote tokenizer can lower this value by reporting a smaller window. You can override it for each model that has a different window. Native Claude requires `max_tokens`, which Rust derives from the remaining window. There are no separate user-configured input and output limits.
 
 ```toml
 context_limit = 32768
@@ -570,14 +585,16 @@ tokenizer = "models/opencode/tokenizer.json"
 top_k = 5
 max_context_chars = 6000
 
-# Add these fields to the corresponding existing model sections.
+[providers.work]
+base_url = "https://models.example.org/v1"
+
 [embeddings]
 context_limit = 8192
-base_url = "https://models.example.org/v1"
+provider = "work"
 model = "embedding-model"
 
 [chat]
-base_url = "https://models.example.org/v1"
+provider = "work"
 model = "answer-model"
 tokenizer = "models/answer/tokenizer.json"
 ```
@@ -595,19 +612,22 @@ With a single shared window, set only the top-level value. The `[embeddings]`, `
 | `ask --verify` | Account for both prompts when selecting passages. Reserve up to a third of the remaining window (at most 1,024 tokens) for the draft, then measure the complete review request again before sending. This reservation does not impose a generation limit. |
 | OpenCode | Recheck the assembled chat request after each tool round. Shrink or remove only the injected reference block. See [provider support](opencode/README.md#dynamic-context-budget). |
 
-Chat accounting includes eight extra tokens for framing. The server decides how many tokens it can generate in the remaining space. To leave more room for answers, reduce the optional RAG block ceiling or the number of excerpts. If an embedding input cannot fit on its own, reduce `chunking.size` and reindex. If a query cannot fit, shorten it.
+Serialized chat counts include an eight-token framing allowance. Remote structured message counts use the provider template. To leave more room for answers, reduce the optional RAG block ceiling or the number of excerpts. If an embedding input cannot fit on its own, reduce `chunking.size` and reindex. If a query cannot fit, shorten it.
 
 ## Optional reranking
 
 Reranking is **off by default**. Edit the existing section of `rag.toml` to enable it. It applies to search, ask and automatic OpenCode retrieval, in any retrieval mode. Changing reranking settings or request budgets does not require reindexing.
 
 ```toml
+[providers.ranking]
+base_url = "https://models.example.org/v1"
+api_key_env = "RUST_RAG_RERANK_KEY"
+
 [reranker]
 enabled = true
 api = "rerank"
-base_url = "https://models.example.org/v1"
+provider = "ranking"
 model = "bge-reranker-v2-m3"
-api_key_env = "RUST_RAG_RERANK_KEY"
 candidates = 30
 top_k = 5
 # min_score = 0.35
@@ -616,7 +636,7 @@ top_k = 5
 ```
 
 * `api = "rerank"` posts `model`, `query`, `documents` and `top_n` to `/rerank`. This is a common provider extension. The response must contain one entry per document in `results`, each with a zero-based `index` and finite `relevance_score`.
-* `api = "chat"` uses the selected model's OpenAI-compatible `/chat/completions` endpoint. Use a chat model that can return a JSON object such as `{"results":[{"index":0,"relevance_score":0.95}]}` in its message content. It must score each item independently from 0 to 1. The client never switches protocols or providers on its own.
+* `api = "chat"` uses the selected model's OpenAI-compatible `/chat/completions` endpoint or native Anthropic `/messages`. Use a chat model that can return a JSON object such as `{"results":[{"index":0,"relevance_score":0.95}]}` in its message content. It must score each item independently from 0 to 1. The client never switches protocols or providers on its own.
 
 The retriever collects up to `candidates` hits (1–200). The reranker scores them before the final cutoff. Results are merged across batches, sorted by descending score and given fresh citation numbers. Ties retain their original order. Use scores comparable across batches. `min_score` is optional and applies to the new scores. Native score scales vary, so inspect `rust-rag --json search "example question"` before choosing a cutoff.
 

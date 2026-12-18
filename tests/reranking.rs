@@ -47,10 +47,12 @@ timeout_seconds = 5
 extensions = ["md"]
 [retrieval]
 top_k = 1
-[reranker]
+[providers.rank]
 base_url = "http://{addr}/v1"
-model = "test-rank"
 api_key_env = "TEST_RANK_KEY"
+[reranker]
+provider = "rank"
+model = "test-rank"
 {settings}
 "#
         );

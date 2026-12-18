@@ -1,194 +1,293 @@
-# 'rust-rag init' creates ./rag.toml. 'rust-rag init --user' creates a user config.
-# 'rust-rag --json config-path' lists all layers, lowest priority first.
-# Paths are relative to the file defining them. Omit keys to inherit user settings.
-# To load only the primary file, set RUST_RAG_MERGE_CONFIG=0 in your environment.
-# After edits, review all active files before running 'rust-rag trust grant'.
-# 'rust-rag doctor' checks local resources. Add --online for synthetic requests.
-# For a shared user config, set roots to the directories you want to search.
-# Replace 32768 with the API's context window in tokens. No input/output quotas.
+# Rust RAG · generated with rust-rag config generate
+# Copy to rag.toml and adjust the examples. Index and search start in local lexical mode.
+# Use single quotes for Windows paths. Relative paths start at the file that declares them.
+# User files merge before project settings unless RUST_RAG_MERGE_CONFIG=0.
+# Review all active files with rust-rag --json config-path before granting trust.
+# Validate with rust-rag config validate. Keep API keys and tokens out of TOML.
+# Total tokens available per model request, including room for the reply. Default is as shown.
 context_limit = 32768
+# HTTP request timeout in seconds. Default is as shown.
 timeout_seconds = 90
+# Maximum inputs per embedding batch. The token budget can split batches further. Default is as shown.
 embedding_batch_size = 16
 
-# All Rust HTTP requests verify TLS with system trust roots. The default uses
-# standard proxy variables and supported platform proxy settings. Other choices
-# are "direct" or an HTTP(S) URL such as "http://proxy.example.org:3128".
-# Use NO_PROXY for bypasses. Keep proxy credentials out of this file.
 [network]
+# Use system proxy settings and environment, direct for no proxy, or an HTTP(S) URL. TLS uses system trust roots. Default is as shown.
 proxy = "system"
 
 [paths]
+# Files and directories to index. Use [] for remote sources only. Default is as shown.
 roots = ["."]
+# SQLite index on a local disk. Share a copy with rust-rag snapshot. Default is as shown.
 database = ".rust-rag/index.sqlite3"
-# Source packages live in <directory>/<plugin ID>/manifest.toml and a sibling
-# .wasm file. Default directory is "plugins" beside the primary configuration.
-# plugins = "plugins"
-# Optional common root for portable citations and 'rust-rag snapshot FILE'.
+# Directory of plugin packages, each with a manifest and an external Wasm component. Default is as shown.
+plugins = "plugins"
+# Store paths relative to this directory. Snapshot readers can set their own root. Default is unset.
 # relative_root = "."
-# Shared local tokenizer for chunking and request budgets. Without a local
-# file, chunking uses characters. See per-model tokenization choices below.
+# Shared Hugging Face tokenizer JSON for chunking and local token counting. Default is unset.
 # tokenizer = "models/tokenizer.json"
 
 [files]
-# Glob patterns are relative to each root. Use **/ to match at any depth.
+# Glob patterns relative to each root. Use **/ to match at any depth. Default is [].
 exclude = ["**/private/**", "**/secrets.*", "**/*.min.js", "**/*.lock"]
-max_bytes = 16777216
-# Check 'index --dry-run' before disabling .ignore and .gitignore rules.
-respect_ignore_files = true
-# Set false to hash every file when size and timestamps are unreliable.
-fast_incremental = true
-# Uncomment to replace the built-in extension list.
+# Replace the built-in list of document, Markdown and source extensions. Default is unset.
 # extensions = ["pdf", "docx", "xlsx", "md", "rs", "py", "ts"]
+# Skip larger local files. Check the selection with index --dry-run. Default is as shown.
+max_bytes = 16777216
+# Honor ignore rules such as .gitignore and .ignore. Default is as shown.
+respect_ignore_files = true
+# Reuse unchanged file metadata. Disable to hash all files on unreliable filesystems. Default is as shown.
+fast_incremental = true
 
-# 'rust-rag index --resume' continues an interrupted manual refresh.
-# 'rust-rag watch' keeps a separate checkpoint per scheduled source.
 [watch]
+# Seconds between local scans by rust-rag watch. Default is as shown.
 local_interval_seconds = 60
+# Seconds between remote source refreshes unless the instance overrides this. Default is as shown.
 remote_interval_seconds = 900
+# Maximum scheduler backoff in seconds after repeated failures. Default is as shown.
 max_backoff_seconds = 3600
 
-# Optional publisher plugins. Build the CLI with --features plugins.
-# Build source packages from the Rust RAG repository root with
-# rustup target add wasm32-unknown-unknown
-# cargo run --locked --manifest-path plugins/Cargo.toml -- --output-dir "/path/to/project/plugins"
-# Run 'rust-rag plugins list' and 'rust-rag credential list' to discover names.
-# Use roots = [] above for remote-only indexing. Never put tokens here.
-# Repeat a plugin ID under a different instance name for each site or repo.
-# Review 'rust-rag plugins inspect company-wiki' before approving access.
-# [plugins.company-wiki]
-# plugin = "confluence"
-# enabled = true
-# base_url = "https://wiki.example.org/confluence"
-# spaces = ["ENG", "OPS"]
-# interval_seconds = 1800
-# page_size = 50
-# max_pages = 10000
-# [plugins.company-wiki.credentials.pat]
-# keyring = "company-wiki"   # rust-rag credential set company-wiki.pat
-# # env = "RUST_RAG_CONFLUENCE_PAT"  # alternative to keyring
-# [plugins.company-wiki.attachments]
-# enabled = true
-# extensions = ["pdf", "docx", "xlsx"]
-# max_bytes = 16777216
-# max_attachments = 10000
-# [plugins.company-wiki.retry]
-# max_retries = 3
-# initial_delay_seconds = 2
-# max_delay_seconds = 30
+[chunking]
+# Chunk length in Unicode characters or tokens with paths.tokenizer. Default is as shown.
+size = 1200
+# Units shared by adjacent chunks. Must be less than size. Default is as shown.
+overlap = 150
 
-# GitHub.com Wiki requires Git 2.31+ on PATH.
+[retrieval]
+# Choose lexical for local SQLite FTS5, vector for embeddings or hybrid for both. Default is as shown.
+mode = "lexical"
+# Default number of passages to return. Default is as shown.
+top_k = 5
+
+[ask]
+# Use auto for selective citations, always to list sources or never to hide them. Default is as shown.
+citations = "auto"
+# Send the draft and evidence to the chat model for a second pass. Override with --verify or --no-verify. Default is as shown.
+verify = false
+# Request JSON mode on compatible OpenAI endpoints. All reviewers must return a valid verdict. Default is as shown.
+verify_json_mode = true
+# Discard weak keyword matches relative to the best score. Zero disables this filter. Reranking bypasses it. Default is as shown.
+min_lexical_ratio = 0.001
+
+[adaptive]
+# Filter weak automatic OpenCode context. Manual search and ask bypass these filters. Default is as shown.
+enabled = true
+# Skip retrieval for greetings and short social messages. Default is as shown.
+skip_greetings = true
+# Minimum cosine similarity before hybrid fusion. Use -1 to disable. Default is as shown.
+min_cosine = 0.15
+# Minimum fraction of the best positive relevance score. Zero disables. Default is as shown.
+min_relative_score = 0.25
+
+[deduplication]
+# Keep the highest-ranked occurrence of repeated passages. Default is as shown.
+enabled = true
+# Word trigram Jaccard threshold. Use 1 for exact matches only. Default is as shown.
+similarity = 0.85
+# Local candidate multiplier from 1 through 16 before deduplication. Default is as shown.
+overfetch = 4
+
+[cache]
+# Persist unencrypted embeddings and remote token counts on disk. Default is as shown.
+enabled = false
+# Custom cache file. Otherwise append .cache.sqlite3 to the database path. Default is unset.
+# path = ".rust-rag/model-cache.sqlite3"
+# Maximum number of cached results. Default is as shown.
+max_entries = 10000
+# Seconds to keep cached results. Default is as shown.
+ttl_seconds = 86400
+
+[injection]
+# Let OpenCode retrieve supporting passages before generation. Default is as shown.
+enabled = true
+# Override the global context window for the assembled OpenCode prompt. Default is unset.
+# context_limit = 8192
+# Local JSON for OpenCode prompt fitting. Otherwise use paths.tokenizer or byte estimates. Default is unset.
+# tokenizer = "models/tokenizer.json"
+# Override the active retrieval count for automatic context. Default is unset.
+# top_k = 3
+# Maximum characters of retrieved context. A full conversation can reduce this further. Default is as shown.
+max_context_chars = 6000
+# Additional token ceiling for just the injected references. Default is unset.
+# max_context_tokens = 1200
+# Optional score floor. Choose a value for the active retrieval method. Default is unset.
+# min_score = 0.35
+# Words excluded from automatic keyword queries. Use [] to keep all words. Default is as shown.
+stop_words = ["a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did", "do", "does", "for", "from", "has", "have", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "please", "should", "that", "the", "their", "there", "these", "this", "to", "was", "we", "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your"]
+
+# Built-ins have fixed endpoints. Only override credentials and model defaults.
+# [providers.openai]  # https://api.openai.com/v1
+# api_key_env = "OPENAI_API_KEY"
+# [providers.claude]  # https://api.anthropic.com/v1
+# api_key_env = "ANTHROPIC_API_KEY"
+# This example shares a local server. Point each model at a provider that supports it.
+[providers.local]
+# Protocol for a custom provider. Choose openai-compatible or anthropic. Default is as shown.
+type = "openai-compatible"
+# API root including version prefix. Use HTTPS for remote systems. Default is "".
+base_url = "http://127.0.0.1:1234/v1"
+# Environment variable name. Choose one credential source or omit both for a keyless custom server. Default is unset.
+# api_key_env = "RUST_RAG_API_KEY"
+# OS password store account. Save the secret once with rust-rag credential set provider.local. Default is unset.
+# api_key_keyring = "work-models"
+# Override the inherited total token window. Model settings take precedence over provider and global values. Default is unset.
+# context_limit = 8192
+# Local tokenizer JSON. Overrides paths.tokenizer for this model or provider. Default is unset.
+# tokenizer = "models/tokenizer.json"
+# Use local to require JSON or remote for the provider's token API. Without a choice, use local JSON or a UTF-8 byte estimate. Default is unset.
+# tokenizer_source = "remote"
+# Remote only. Absolute path on this provider's host. Defaults normally resolve to /v1/tokenize or /v1/messages/count_tokens for Claude. Default is unset.
+# tokenize_endpoint = "/tokenize"
+# OpenAI-compatible remote input field. Use text, prompt, input, content or messages for chat templates. Omit for Claude. Default is unset.
+# tokenize_field = "prompt"
+
+[embeddings]
+# Required provider ID for this model. Use openai, claude for chat, or a named custom provider. Default is "".
+provider = "local"
+# Model ID as advertised by the selected provider. Replace the sample before use. Default is "".
+model = "text-embedding-3-small"
+# Override the inherited total token window. Model settings take precedence over provider and global values. Default is unset.
+# context_limit = 8192
+# Local tokenizer JSON. Overrides paths.tokenizer for this model or provider. Default is unset.
+# tokenizer = "models/tokenizer.json"
+# Use local to require JSON or remote for the provider's token API. Without a choice, use local JSON or a UTF-8 byte estimate. Default is unset.
+# tokenizer_source = "remote"
+# Remote only. Absolute path on this provider's host. Defaults normally resolve to /v1/tokenize or /v1/messages/count_tokens for Claude. Default is unset.
+# tokenize_endpoint = "/tokenize"
+# OpenAI-compatible remote input field. Use text, prompt, input, content or messages for chat templates. Omit for Claude. Default is unset.
+# tokenize_field = "prompt"
+
+[chat]
+# Required provider ID for this model. Use openai, claude for chat, or a named custom provider. Default is "".
+provider = "local"
+# Model ID as advertised by the selected provider. Replace the sample before use. Default is "".
+model = "gpt-4o-mini"
+# Override the inherited total token window. Model settings take precedence over provider and global values. Default is unset.
+# context_limit = 8192
+# Local tokenizer JSON. Overrides paths.tokenizer for this model or provider. Default is unset.
+# tokenizer = "models/tokenizer.json"
+# Use local to require JSON or remote for the provider's token API. Without a choice, use local JSON or a UTF-8 byte estimate. Default is unset.
+# tokenizer_source = "remote"
+# Remote only. Absolute path on this provider's host. Defaults normally resolve to /v1/tokenize or /v1/messages/count_tokens for Claude. Default is unset.
+# tokenize_endpoint = "/tokenize"
+# OpenAI-compatible remote input field. Use text, prompt, input, content or messages for chat templates. Omit for Claude. Default is unset.
+# tokenize_field = "messages"
+
+[reranker]
+# Send the question and candidates for reranking, even in lexical mode. Default is as shown.
+enabled = false
+# Choose rerank for a native /rerank endpoint or chat for model-based scoring. Default is as shown.
+api = "rerank"
+# Maximum number of candidates considered before reranking. Default is as shown.
+candidates = 30
+# Override retrieval.top_k when reranking is enabled. Default is unset.
+# top_k = 3
+# Drop reranked passages below this model-specific score. Default is unset.
+# min_score = 0.35
+# Required provider ID for this model. Use openai, claude for chat, or a named custom provider. Default is "".
+provider = "local"
+# Model ID as advertised by the selected provider. Replace the sample before use. Default is "".
+model = "bge-reranker-v2-m3"
+# Override the inherited total token window. Model settings take precedence over provider and global values. Default is unset.
+# context_limit = 8192
+# Local tokenizer JSON. Overrides paths.tokenizer for this model or provider. Default is unset.
+# tokenizer = "models/tokenizer.json"
+# Use local to require JSON or remote for the provider's token API. Without a choice, use local JSON or a UTF-8 byte estimate. Default is unset.
+# tokenizer_source = "remote"
+# Remote only. Absolute path on this provider's host. Defaults normally resolve to /v1/tokenize or /v1/messages/count_tokens for Claude. Default is unset.
+# tokenize_endpoint = "/tokenize"
+# OpenAI-compatible remote input field. Use text, prompt, input, content or messages for chat templates. Omit for Claude. Default is unset.
+# tokenize_field = "prompt"
+
+# Optional sources · install packages first and review with rust-rag plugins inspect NAME.
+# Uncomment only the desired keys. Choose one credential source per named slot.
 # [plugins.project-wiki]
 # plugin = "github-wiki"
 # enabled = true
 # repository = "owner/repository"
-# interval_seconds = 3600
-# credentials.pat.keyring = "project-wiki" # omit for public access
-#
-# [plugins.team-wiki]
-# plugin = "github-wiki"
-# enabled = true
-# repository = "owner/another-repository"
-# credentials.pat.keyring = "team-wiki"
+# credentials.pat.keyring = "project-wiki"
 
-[chunking]
-# Units are Unicode characters by default, tokens with paths.tokenizer.
-size = 1200
-overlap = 150
+# [plugins.company-wiki]
+# Installed package ID. Give each instance its own table name. Default is "".
+# plugin = "confluence"
+# Enable this source after installing the plugin and reviewing its permissions. Default is false.
+# enabled = false
+# Site URL including any deployment path. GitHub Wiki uses https://github.com. Default is "".
+# base_url = "https://wiki.example.org/confluence"
+# Distinct Confluence space keys to include. Default is [].
+# spaces = ["ENG", "OPS"]
+# Items per listing request, from 1 through 200. Default is 50.
+# page_size = 50
+# Limit the number of pages in a sync. Default is 10000.
+# max_pages = 10000
+# Explicit package manifest instead of paths.plugins/<plugin>/manifest.toml. Default is unset.
+# manifest = "plugins/confluence/manifest.toml"
+# GitHub.com Wiki repository in owner/name form. Omit for Confluence. Default is unset.
+# repository = "owner/repository"
+# Override watch.remote_interval_seconds for this instance. Default is unset.
+# interval_seconds = 1800
+# Additional plugin-specific settings passed to Wasm. Never put secrets here. Default is {}.
+# settings = {}
 
-[retrieval]
-# lexical = local SQLite FTS5, vector = embeddings, hybrid = both.
-mode = "lexical"
-top_k = 5
+# [plugins.company-wiki.credentials.pat]
+# Bind this manifest slot to an environment variable instead of the OS store. Default is unset.
+# env = "CONFLUENCE_PAT"
+# OS password store account. Required unbound slots receive an account automatically. Default is unset.
+# keyring = "company-wiki"
 
-[ask]
-# auto lets the model omit citations for simple answers. Use always to show
-# sources on every grounded answer or never to hide them. JSON keeps the evidence.
-citations = "auto"
-# Optional second call to the chat model to check the draft and correct it
-# against the same passages. Override with ask --verify or ask --no-verify.
-verify = false
-# Set false if the endpoint rejects response_format. Review still requires JSON.
-verify_json_mode = true
-# Ignore very weak partial keyword matches. Set to 0 to keep all candidates.
-# This filter is skipped when the reranker is enabled.
-min_lexical_ratio = 0.001
+# [plugins.company-wiki.attachments]
+# Index supported Confluence attachments incrementally with local extractors. Default is false.
+# enabled = false
+# Allowed attachment formats. Remove formats to narrow access. Default is ["pdf", "docx", "xlsx"].
+# extensions = ["pdf", "docx", "xlsx"]
+# Maximum download size per attachment in bytes. Default is 16777216.
+# max_bytes = 16777216
+# Maximum total attachments per source sync. Default is 10000.
+# max_attachments = 10000
 
-# Automatic context only. Manual search and ask bypass these filters.
-[adaptive]
-enabled = true
-skip_greetings = true
-min_cosine = 0.15           # before hybrid fusion (-1 disables)
-min_relative_score = 0.25   # fraction of a positive best score (0 disables)
+# [plugins.company-wiki.retry]
+# Retries after a transient change during a fetch. Zero disables retries. Default is 3.
+# max_retries = 3
+# Seconds to wait before retrying a changed item. Default is 2.
+# initial_delay_seconds = 2
+# Maximum retry delay in seconds for a changed item. Default is 30.
+# max_delay_seconds = 30
 
-# For all retrieval modes, keep the best citation for a repeated passage.
-[deduplication]
-enabled = true
-similarity = 0.85           # word trigram Jaccard threshold (1 = exact only)
-overfetch = 4               # local candidate multiplier, from 1 to 16
+# Legacy single Confluence source. Prefer named plugin instances above for new setups.
+# [confluence]
+# Enable this source after installing the plugin and reviewing its permissions. Default is false.
+# enabled = false
+# Site URL including any deployment path. GitHub Wiki uses https://github.com. Default is "".
+# base_url = "https://wiki.example.org/confluence"
+# Distinct Confluence space keys to include. Default is [].
+# spaces = ["ENG", "OPS"]
+# Items per listing request, from 1 through 200. Default is 50.
+# page_size = 50
+# Limit the number of pages in a sync. Default is 10000.
+# max_pages = 10000
+# Environment variable holding the Confluence personal access token. Default is unset.
+# api_key_env = "CONFLUENCE_PAT"
+# Alternative OS password store account for the Confluence token. Default is unset.
+# api_key_keyring = "company-wiki"
+# Legacy override for the Confluence Wasm component path. Default is unset.
+# component = "plugins/confluence/confluence.wasm"
+# Expected SHA-256 digest for a legacy component override. Default is unset.
+# component_sha256 = "replace-with-64-hex-digits"
 
-# Optional persistent cache of unencrypted embeddings and remote token counts.
-# Default path appends ".cache.sqlite3" to the effective database path.
-[cache]
-enabled = false
-# path = ".rust-rag/model-cache.sqlite3"
-max_entries = 10000
-ttl_seconds = 86400
+# [confluence.attachments]
+# Index supported Confluence attachments incrementally with local extractors. Default is false.
+# enabled = false
+# Allowed attachment formats. Remove formats to narrow access. Default is ["pdf", "docx", "xlsx"].
+# extensions = ["pdf", "docx", "xlsx"]
+# Maximum download size per attachment in bytes. Default is 16777216.
+# max_bytes = 16777216
+# Maximum total attachments per source sync. Default is 10000.
+# max_attachments = 10000
 
-# Automatically shrink or omit references as the OpenCode conversation grows.
-[injection]
-enabled = true
-# context_limit = 32768       # override the global window for OpenCode
-# tokenizer = "models/opencode/tokenizer.json"
-# top_k = 3                   # otherwise inherits the active search default
-max_context_chars = 6000
-# max_context_tokens = 1200   # optional extra ceiling on just the RAG block
-# min_score = 0.4             # check the score scale before choosing a cutoff
-# stop_words = []             # replace English stop words for keyword matching
-
-# Per model, choose api_key_env OR api_key_keyring, or leave both commented for
-# unauthenticated servers. The keyring setting is an account label. Save the key
-# using 'rust-rag credential set embeddings' (or reranker or chat).
-# Optional second stage, used by search, ask and OpenCode. Enabling this sends
-# questions and candidate text to the reranker even in lexical mode.
-[reranker]
-enabled = false
-api = "rerank"                # "rerank" -> /rerank, "chat" -> /chat/completions
-base_url = "http://127.0.0.1:1234/v1"
-model = "bge-reranker-v2-m3"
-candidates = 30
-# top_k = 5
-# min_score = 0.35
-# api_key_env = "RUST_RAG_RERANK_KEY"
-# api_key_keyring = "work-reranker"
-# context_limit = 8192
-# Choose remote or local independently for each model, including chat reranking.
-# tokenizer_source = "remote"   # POST /v1/tokenize on this model's host
-# For native vLLM use these two lines. Keep /v1/tokenize if your gateway uses it.
-# tokenize_endpoint = "/tokenize"  # absolute path on this host
-# tokenize_field = "prompt"        # text, prompt, input or content
-# For local counting, set tokenizer_source = "local" and provide a JSON file.
-# tokenizer = "models/reranker/tokenizer.json"
-
-# Set your own OpenAI-compatible base URLs, including any API version prefix.
-[embeddings]
-base_url = "http://127.0.0.1:1234/v1"
-model = "text-embedding-3-small"
-# api_key_env = "RUST_RAG_API_KEY"
-# api_key_keyring = "work-embeddings"
-# context_limit = 8192
-# tokenizer_source = "local"    # requires tokenizer below or paths.tokenizer
-# tokenizer = "models/embeddings/tokenizer.json"
-# For remote counting, change tokenizer_source to "remote" (default /v1/tokenize).
-# For native vLLM use these two lines. Keep /v1/tokenize if your gateway uses it.
-# tokenize_endpoint = "/tokenize"
-# tokenize_field = "prompt"
-# Omitting tokenizer_source keeps the existing model JSON, shared JSON,
-# then UTF-8 byte fallback. Explicit local or remote never falls back to bytes.
-
-[chat]
-base_url = "http://127.0.0.1:1234/v1"
-model = "gpt-4o-mini"
-# api_key_env = "RUST_RAG_API_KEY"
-# api_key_keyring = "work-chat"
-# context_limit = 32768
-# tokenizer = "models/chat/tokenizer.json"
+# [confluence.retry]
+# Retries after a transient change during a fetch. Zero disables retries. Default is 3.
+# max_retries = 3
+# Seconds to wait before retrying a changed item. Default is 2.
+# initial_delay_seconds = 2
+# Maximum retry delay in seconds for a changed item. Default is 30.
+# max_delay_seconds = 30

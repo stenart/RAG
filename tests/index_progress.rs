@@ -174,10 +174,12 @@ size = 16
 overlap = 0
 [retrieval]
 mode = "vector"
-[embeddings]
+[providers.vectors]
 base_url = "http://{host}/PRIVATE_ENDPOINT"
-model = "PRIVATE_MODEL"
 api_key_env = "TEST_EMBED_KEY"
+[embeddings]
+provider = "vectors"
+model = "PRIVATE_MODEL"
 "#
         ),
     )?;

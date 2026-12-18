@@ -171,19 +171,22 @@ roots = ${JSON.stringify([join(cwd, "guide.md"), join(cwd, "deployments.md")])}
 size = 32768
 [retrieval]
 mode = "vector"
-[embeddings]
+[providers.mock]
 base_url = "${baseURL}"
-model = "embed"
 tokenizer_source = "remote"
+[embeddings]
+provider = "mock"
+model = "embed"
 [reranker]
 enabled = true
 api = "rerank"
-base_url = "${baseURL}"
+provider = "mock"
 model = "rank"
-tokenizer_source = "remote"
 [chat]
-base_url = "${baseURL}"
+provider = "mock"
 model = "reader"
+tokenizer_source = "local"
+tokenizer = "tokenizer.json"
 [injection]
 top_k = 1
 max_context_chars = 32768

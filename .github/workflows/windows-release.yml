@@ -1,29 +1,59 @@
 name: Windows release
+run-name: Windows build for ${{ github.event.workflow_run.display_title }}
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
+  workflow_run:
+    workflows: ["Release published"]
+    types: [completed]
 
 permissions: {}
 
 jobs:
+  verify:
+    if: >-
+      github.event.workflow_run.event == 'release' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow.path == '.github/workflows/release-published.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_id: ${{ steps.validate.outputs.release_id }}
+      sha: ${{ steps.validate.outputs.sha }}
+    steps:
+      - name: Verify the release and resolve its tag before checking out code
+        id: validate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN: ${{ github.event.workflow_run.display_title }}
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_RUN" =~ ^release-([0-9]+)$ ]]
+          release_id="${BASH_REMATCH[1]}"
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/$release_id")
+          tag=$(jq -er 'select(.draft == false and .published_at != null) | .tag_name | @uri' <<<"$release")
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)
+          [[ "$sha" == "$RELEASE_SHA" ]]
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: verify
     runs-on: windows-2025
     timeout-minutes: 180
     permissions:
       contents: read
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
-      # Limit simultaneous LLVM compilations on standard Windows runners.
       CARGO_BUILD_JOBS: "2"
-      # The temporary plugin composer runs in the dev profile.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - name: Check out the exact commit from the event
+      - name: Check out the verified release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.verify.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -35,8 +65,69 @@ jobs:
           rustup toolchain install "$env:RUSTUP_TOOLCHAIN" --profile minimal
           --component llvm-tools-preview --target wasm32-unknown-unknown --no-self-update
 
+      - name: Check cache invalidation and package stability
+        run: python -B -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Identify the compiler, SDK and source inputs
+        id: inputs
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $msvc = Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -First 1
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Include" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$msvc -or !$sdk) { throw 'MSVC or Windows SDK is missing' }
+          $env:RAG_NATIVE_TOOLS = "$msvc/$($sdk.Name)"
+          "RAG_NATIVE_TOOLS=$env:RAG_NATIVE_TOOLS" >> $env:GITHUB_ENV
+          python scripts/build-optimized.py --cache-keys >> $env:GITHUB_OUTPUT
+
+      # A complete hit can skip both vendoring and downloading compiler caches.
+      # On partial hits the builder checks individual input and output digests.
+      - name: Restore checksummed CLI and plugin packages
+        id: packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rag/dist
+          key: rag-dist-v1-${{ steps.inputs.outputs.tools }}-${{ steps.inputs.outputs.dist }}
+          restore-keys: rag-dist-v1-${{ steps.inputs.outputs.tools }}-
+
+      - name: Reuse locked downloads and vendored crate sources
+        if: steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ${{ runner.temp }}/rag/cargo/vendor
+          key: rag-vendor-v1-${{ steps.inputs.outputs.vendor }}
+          restore-keys: rag-vendor-v1-
+
+      - name: Reuse instrumented dependencies across native source changes
+        if: steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rag/generate
+          key: rag-generate-v1-${{ steps.inputs.outputs.tools }}-${{ steps.inputs.outputs.instrument }}
+          restore-keys: rag-generate-v1-${{ steps.inputs.outputs.tools }}-
+
+      - name: Reuse the second pass only for identical native and training inputs
+        if: steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rag/use
+          key: rag-use-v1-${{ steps.inputs.outputs.tools }}-${{ steps.inputs.outputs.native }}
+
+      - name: Reuse WASM and component builder dependencies
+        if: steps.packages.outputs.cache-hit != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/rag/wasm
+          key: rag-wasm-v1-${{ steps.inputs.outputs.tools }}-${{ steps.inputs.outputs.plugins }}
+          restore-keys: rag-wasm-v1-${{ steps.inputs.outputs.tools }}-
+
       - name: Build the PGO-trained CLI and optimized source plugins
-        run: python scripts/build-optimized.py --output-dir "$env:RUNNER_TEMP/rust-rag"
+        run: >-
+          python scripts/build-optimized.py --cache-dir "$env:RUNNER_TEMP/rag"
+          --output-dir "$env:RUNNER_TEMP/rust-rag"
 
       - name: Package and test the extracted ZIP
         run: >-
@@ -49,11 +140,11 @@ jobs:
           path: ${{ runner.temp }}/rust-rag-windows-x86_64.zip
           if-no-files-found: error
           archive: false
+          overwrite: true
 
   # Only this job can write to releases. It never checks out or runs the build.
   publish:
-    if: github.event_name == 'release'
-    needs: build
+    needs: [verify, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -63,8 +154,23 @@ jobs:
           name: rust-rag-windows-x86_64.zip
           skip-decompress: true
 
-      - name: Attach the ZIP to the published release
+      - name: Attach the ZIP and verify the downloaded release asset
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload --repo "$GITHUB_REPOSITORY" -- "$RELEASE_TAG" rust-rag-windows-x86_64.zip
+          RELEASE_ID: ${{ needs.verify.outputs.release_id }}
+          RELEASE_SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          file=rust-rag-windows-x86_64.zip
+          release=$(gh api "$api/releases/$RELEASE_ID")
+          tag=$(jq -er 'select(.draft == false and .published_at != null) | .tag_name' <<<"$release")
+          ref=$(jq -r '.tag_name | @uri' <<<"$release")
+          [[ "$(gh api "$api/commits/refs/tags/$ref" --jq .sha)" == "$RELEASE_SHA" ]]
+          if ! jq -e --arg name "$file" 'any(.assets[]; .name == $name)' <<<"$release" >/dev/null; then
+            gh release upload --repo "$GITHUB_REPOSITORY" -- "$tag" "$file"
+          fi
+          id=$(gh api "$api/releases/$RELEASE_ID" | jq -er --arg name "$file" '.assets[] | select(.name == $name and .state == "uploaded") | .id')
+          gh api "$api/releases/assets/$id" -H "Accept: application/octet-stream" > "$RUNNER_TEMP/attached.zip"
+          cmp "$file" "$RUNNER_TEMP/attached.zip"
+          sha256sum "$file"

@@ -42,10 +42,12 @@ database = "data/index.sqlite3"
 proxy = "direct"
 [retrieval]
 mode = "vector"
-[embeddings]
+[providers.vectors]
 base_url = "http://{addr}/embed/v1"
-model = "test-embed"
 api_key_env = "TEST_EMBED_KEY"
+[embeddings]
+provider = "vectors"
+model = "test-embed"
 tokenizer_source = "remote"
 {extra}
 "#
@@ -268,10 +270,12 @@ fn reranker_reuses_token_counts_and_always_rescores() {
         ENABLED,
         &format!(
             r#"
+[providers.rank]
+base_url = "http://{}/rank/v1"
 [reranker]
+provider = "rank"
 enabled = true
 model = "rank"
-base_url = "http://{}/rank/v1"
 tokenizer_source = "remote"
 "#,
             p.server.server_addr()

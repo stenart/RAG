@@ -87,6 +87,11 @@ impl Project {
         } else {
             "lexical"
         };
+        let auth = if overrides.starts_with(REMOTE) {
+            "api_key_env = 'TEST_EMBED_KEY'"
+        } else {
+            ""
+        };
         let addr = self.server.server_addr();
         let file = self.dir.path().join("rag.toml");
         fs::write(
@@ -98,8 +103,11 @@ impl Project {
 roots = ["docs"]
 [retrieval]
 mode = "{mode}"
-[{model}]
+[providers.mock]
 base_url = "http://{addr}/v1"
+{auth}
+[{model}]
+provider = "mock"
 model = "test"
 {overrides}
 "#
@@ -163,8 +171,7 @@ model = "test"
     }
 }
 
-const REMOTE: &str =
-    "context_limit = 7\ntokenizer_source = 'remote'\napi_key_env = 'TEST_EMBED_KEY'";
+const REMOTE: &str = "context_limit = 7\ntokenizer_source = 'remote'";
 
 #[test]
 fn cli_remote_counts_split_batches_and_reject_an_oversized_query() -> Result<()> {
@@ -402,11 +409,13 @@ roots = ["docs"]
 tokenizer = "words.json"
 [retrieval]
 mode = "vector"
-[embeddings]
+[providers.mock]
 base_url = "http://{addr}/v1"
+[embeddings]
+provider = "mock"
 model = "embed"
 [chat]
-base_url = "http://{addr}/v1"
+provider = "mock"
 model = "chat"
 "#
         ),

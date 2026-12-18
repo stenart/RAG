@@ -1,5 +1,6 @@
 mod index_output;
 mod opencode;
+mod tui;
 
 use index_output::ProgressMode;
 use std::{
@@ -48,6 +49,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Operation {
+    /// Open the interactive terminal interface.
+    Tui,
     /// Create a sample config without overwriting an existing file.
     Init {
         /// Create the preferred per-user configuration instead of ./rag.toml.
@@ -143,6 +146,9 @@ enum PluginCommand {
     },
     Approve {
         name: String,
+        /// Require an exact match with the permissions shown by the terminal UI.
+        #[arg(long, hide = true)]
+        review_digest: Option<String>,
     },
     Revoke {
         name: String,
@@ -151,6 +157,15 @@ enum PluginCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
+    /// Print or save the complete annotated configuration without reading local settings.
+    Generate {
+        /// Create this file. With --check, compare it against the generated reference.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Verify the output file, defaulting to rag.example.toml.
+        #[arg(long)]
+        check: bool,
+    },
     /// Check the configuration syntax, paths and setting ranges, without I/O to providers.
     Validate,
 }
@@ -201,6 +216,10 @@ fn manage_credential(cfg: &Config, command: CredentialCommand, json: bool) -> Re
         "embeddings" => &cfg.embeddings,
         "reranker" => &cfg.reranker.endpoint,
         "chat" => &cfg.chat,
+        name if name.starts_with("provider.") => {
+            credential = cfg.provider_model(&name["provider.".len()..])?;
+            &credential
+        }
         _ => {
             credential = rust_rag::plugins::credential(cfg, name)?;
             &credential
@@ -344,7 +363,19 @@ fn apply_overrides(cli: &Cli, mut cfg: Config) -> Result<Config> {
 }
 
 fn main() -> Result<ExitCode> {
-    let cli = Cli::parse();
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let cli = if interactive && std::env::args_os().len() == 1 {
+        Cli::parse_from(["rust-rag", "tui"])
+    } else {
+        Cli::parse()
+    };
+    if matches!(cli.command, Operation::Tui) {
+        anyhow::ensure!(
+            interactive && !cli.json,
+            "tui requires an interactive terminal without --json"
+        );
+        return tui::run(&cli).map(|_| ExitCode::SUCCESS);
+    }
     let progress_json = matches!(
         cli.command,
         Operation::Index {
@@ -395,6 +426,47 @@ fn main() -> Result<ExitCode> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if let Operation::Config(ConfigCommand::Generate { output, check }) = cli.command {
+        let reference = rust_rag::settings::generate();
+        if !check && output.is_none() {
+            if cli.json {
+                return print_json(&serde_json::json!({"toml":reference}));
+            }
+            return Ok(io::stdout().write_all(reference.as_bytes())?);
+        }
+        let path = output.unwrap_or_else(|| PathBuf::from("rag.example.toml"));
+        if check {
+            let actual = fs::read_to_string(&path)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            anyhow::ensure!(
+                actual.replace("\r\n", "\n") == reference,
+                "{} differs from the generated configuration",
+                path.display()
+            );
+        } else {
+            let dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            file.write_all(reference.as_bytes())?;
+            file.persist_noclobber(&path).with_context(|| {
+                format!(
+                    "cannot create {} without overwriting an existing file",
+                    path.display()
+                )
+            })?;
+        }
+        if cli.json {
+            return print_json(&serde_json::json!({"config":path, "checked":check}));
+        }
+        println!(
+            "{} {}",
+            if check { "Verified" } else { "Created" },
+            path.display()
+        );
+        return Ok(());
+    }
     if let Operation::Opencode(command) = cli.command {
         return command.run(cli.json);
     }
@@ -506,13 +578,22 @@ database = ".rust-rag/index.sqlite3"
     let cfg = load(&cli)?;
     match cli.command {
         Operation::Plugins { command } => {
-            let (action, name) = match command.unwrap_or(PluginCommand::List) {
-                PluginCommand::List => ("list", None),
-                PluginCommand::Inspect { name } => ("inspect", Some(name)),
-                PluginCommand::Approve { name } => ("approve", Some(name)),
-                PluginCommand::Revoke { name } => ("revoke", Some(name)),
+            let (action, name, digest) = match command.unwrap_or(PluginCommand::List) {
+                PluginCommand::List => ("list", None, None),
+                PluginCommand::Inspect { name } => ("inspect", Some(name), None),
+                PluginCommand::Approve {
+                    name,
+                    review_digest,
+                } => ("approve", Some(name), review_digest),
+                PluginCommand::Revoke { name } => ("revoke", Some(name), None),
             };
-            return rust_rag::plugins::manage(&cfg, action, name.as_deref(), cli.json);
+            return rust_rag::plugins::manage_reviewed(
+                &cfg,
+                action,
+                name.as_deref(),
+                cli.json,
+                digest.as_deref(),
+            );
         }
         Operation::Index { dry_run: false, .. } => {
             rust_rag::plugins::prepare(
@@ -566,6 +647,7 @@ database = ".rust-rag/index.sqlite3"
             println!("Snapshot saved to {}", destination.display());
         }
         Operation::Init { .. }
+        | Operation::Tui
         | Operation::Opencode(_)
         | Operation::Plugins { .. }
         | Operation::Watch

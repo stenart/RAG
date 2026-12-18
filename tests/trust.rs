@@ -67,10 +67,12 @@ database = "output/index.sqlite3"
 tokenizer = "missing.json"
 [retrieval]
 mode = "vector"
-[embeddings]
+[providers.vectors]
 base_url = "https://invalid.example/v1"
-model = "DO_NOT_PRINT"
 api_key_env = "DO_NOT_PRINT"
+[embeddings]
+provider = "vectors"
+model = "DO_NOT_PRINT"
 [cache]
 enabled = true
 "#,

@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// Citation IDs are one-based ranks, scoped to this result set.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Hit {
     pub id: usize,
     pub path: String,

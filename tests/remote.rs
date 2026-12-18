@@ -34,14 +34,18 @@ overlap = 0
 [retrieval]
 mode = "{mode}"
 top_k = 2
-[embeddings]
+[providers.vectors]
 base_url = "http://{addr}/embed/v1/"
-model = "test-embed"
 api_key_env = "TEST_EMBED_KEY"
-[chat]
+[embeddings]
+provider = "vectors"
+model = "test-embed"
+[providers.answer]
 base_url = "http://{addr}/answer/v1"
-model = "test-chat"
 api_key_env = "TEST_CHAT_KEY"
+[chat]
+provider = "answer"
+model = "test-chat"
 "#
         );
         fs::write(dir.path().join("rag.toml"), config).unwrap();

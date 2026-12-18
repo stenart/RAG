@@ -59,15 +59,19 @@ fn offline_checks_avoid_keyring_network_and_database_creation() {
 enabled = true
 [retrieval]
 mode = "hybrid"
-[embeddings]
+[providers.vectors]
 base_url = "https://do-not-print.invalid/v1"
-model = "do-not-print-model"
 api_key_keyring = "do-not-print-account"
+[embeddings]
+provider = "vectors"
+model = "do-not-print-model"
 tokenizer_source = "remote"
-[chat]
+[providers.answer]
 base_url = "https://do-not-print.invalid/v1"
-model = "do-not-print-chat"
 api_key_env = "DIAGNOSTIC_TEST_KEY"
+[chat]
+provider = "answer"
+model = "do-not-print-chat"
 "#,
     )
     .unwrap();
@@ -102,17 +106,22 @@ tokenizer = "missing.json"
 [retrieval]
 mode = "vector"
 [embeddings]
+provider = "openai"
 tokenizer_source = "local"
 tokenizer = "valid.json"
-[reranker]
-enabled = true
-model = "do-not-print-model"
+[providers.rank]
 base_url = "http://do-not-print.invalid/v1"
 api_key_keyring = "do-not-print-account"
-[chat]
-model = "do-not-print-chat"
+[reranker]
+provider = "rank"
+enabled = true
+model = "do-not-print-model"
+[providers.answer]
 base_url = "https://do-not-print.invalid/v1"
 api_key_env = "MISSING_DIAGNOSTIC_TEST_KEY"
+[chat]
+provider = "answer"
+model = "do-not-print-chat"
 "#,
     )
     .unwrap();
@@ -183,19 +192,25 @@ proxy="direct"
 enabled=true
 [retrieval]
 mode="vector"
-[embeddings]
+[providers.vectors]
 base_url="http://{host}/embed/v1"
-model="do-not-print-model"
 api_key_env="DIAGNOSTIC_TEST_KEY"
+[embeddings]
+provider="vectors"
+model="do-not-print-model"
 tokenizer_source="remote"
+[providers.rank]
+base_url="http://{host}/rank/v1"
 [reranker]
+provider="rank"
 enabled=true
 api="{api}"
-base_url="http://{host}/rank/v1"
 model="do-not-print-reranker"
 tokenizer_source="remote"
-[chat]
+[providers.answer]
 base_url="http://{host}/v1"
+[chat]
+provider="answer"
 model="do-not-print-chat"
 "#
             ),
@@ -269,8 +284,10 @@ timeout_seconds=3
 proxy="direct"
 [retrieval]
 mode="vector"
-[embeddings]
+[providers.vectors]
 base_url="http://{host}/v1"
+[embeddings]
+provider="vectors"
 model="do-not-print-model"
 tokenizer_source="remote"
 "#
@@ -325,8 +342,10 @@ proxy="direct"
 enabled=true
 [retrieval]
 mode="vector"
-[embeddings]
+[providers.vectors]
 base_url="http://{host}/v1"
+[embeddings]
+provider="vectors"
 model="do-not-print-model"
 "#
         ),

@@ -19,6 +19,7 @@ use wit_component::ComponentEncoder;
 
 const SOURCE: &str = "rust-rag:source/source@1.0.0";
 const HOST: &str = "rust-rag:source/host@1.0.0";
+const PLUGINS: [&str; 3] = ["confluence", "github-wiki", "example"];
 
 // Panic locations in dependencies can otherwise embed a developer's home path
 // even when debuginfo is stripped. Cargo's encoded form also handles spaces.
@@ -43,25 +44,26 @@ fn guest_flags(root: &Path) -> String {
     flags
 }
 
-fn build_guests(root: &Path, profile: &str) -> Result<Vec<Value>> {
+fn build_guests(root: &Path, profile: &str, plugins: &[&str]) -> Result<Vec<Value>> {
     // Let Cargo resolve the actual output paths, including a custom target directory.
-    let output = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut cargo = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    cargo
         .env("CARGO_ENCODED_RUSTFLAGS", guest_flags(root))
         .args(["build", "--locked", "--profile", profile, "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([
             "--target",
             "wasm32-unknown-unknown",
-            "-p",
-            "connector",
-            "-p",
-            "renderer",
-            "-p",
-            "github-wiki",
-            "-p",
-            "example",
             "--message-format=json-render-diagnostics",
-        ])
+        ]);
+    for &name in plugins {
+        if name == "confluence" {
+            cargo.args(["-p", "connector", "-p", "renderer"]);
+        } else {
+            cargo.args(["-p", name]);
+        }
+    }
+    let output = cargo
         .stderr(Stdio::inherit())
         .output()
         .context("could not start Cargo to compile source plugins")?;
@@ -109,13 +111,25 @@ fn compose_confluence(artifacts: &[Value]) -> Result<Vec<u8>> {
     Ok(graph.encode(EncodeOptions::default())?)
 }
 
-fn build_options(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, &'static str)> {
-    const USAGE: &str = "Usage: source-build [--optimized] [--output-dir PATH]";
+fn build_options(
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<(PathBuf, &'static str, Vec<&'static str>)> {
+    const USAGE: &str = "Usage: source-build [--optimized] [--output-dir PATH] [--plugin ID]...";
     let mut profile = "release";
     let mut output = None;
+    let mut plugins = Vec::new();
     while let Some(flag) = args.next() {
         match flag.to_str() {
             Some("--optimized") if profile == "release" => profile = "optimized",
+            Some("--plugin") => {
+                let id = args.next().context(USAGE)?;
+                let name = PLUGINS
+                    .into_iter()
+                    .find(|&name| id == name)
+                    .with_context(|| format!("Expected one of {}", PLUGINS.join(", ")))?;
+                ensure!(!plugins.contains(&name), "Duplicate plugin {name}");
+                plugins.push(name);
+            }
             Some("--output-dir") if output.is_none() => {
                 let path = args.next().context(USAGE)?;
                 ensure!(
@@ -126,14 +140,22 @@ fn build_options(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, &
             }
             Some("--help" | "-h") => {
                 println!(
-                    "{USAGE}\nDefault output directory: ./plugins\nUse --optimized for speed and fat LTO. The default release profile favors size."
+                    "{USAGE}\nDefault output directory: ./plugins\nDefault plugins: {}\nUse --optimized for speed and fat LTO. The default release profile favors size.",
+                    PLUGINS.join(", ")
                 );
                 std::process::exit(0);
             }
             _ => anyhow::bail!(USAGE),
         }
     }
-    Ok((output.unwrap_or_else(|| PathBuf::from("plugins")), profile))
+    if plugins.is_empty() {
+        plugins.extend(PLUGINS);
+    }
+    Ok((
+        output.unwrap_or_else(|| PathBuf::from("plugins")),
+        profile,
+        plugins,
+    ))
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {
@@ -232,28 +254,45 @@ fn save(output: &Path, name: &str, bytes: Vec<u8>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let (output, profile) = build_options(env::args_os().skip(1))?;
+    let (output, profile, plugins) = build_options(env::args_os().skip(1))?;
     ensure_directory(&output)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifacts = build_guests(root, profile)?;
-    save(&output, "confluence", compose_confluence(&artifacts)?)?;
-    save(&output, "github-wiki", encode(&artifacts, "github_wiki")?)?;
-    save(&output, "example", encode(&artifacts, "example")?)?;
+    let artifacts = build_guests(root, profile, &plugins)?;
+    for name in plugins {
+        let bytes = if name == "confluence" {
+            compose_confluence(&artifacts)?
+        } else {
+            encode(&artifacts, &name.replace('-', "_"))?
+        };
+        save(&output, name, bytes)?;
+    }
     Ok(())
 }
 
 #[test]
 fn optimized_guest_profile_is_opt_in_and_independent_of_destination() -> Result<()> {
     let parse = |args: &[&str]| build_options(args.iter().map(OsString::from));
-    assert_eq!(parse(&[])?, (PathBuf::from("plugins"), "release"));
+    assert_eq!(
+        parse(&[])?,
+        (PathBuf::from("plugins"), "release", PLUGINS.to_vec())
+    );
     for args in [
         ["--optimized", "--output-dir", "custom path"],
         ["--output-dir", "custom path", "--optimized"],
     ] {
-        assert_eq!(parse(&args)?, (PathBuf::from("custom path"), "optimized"));
+        assert_eq!(
+            parse(&args)?,
+            (PathBuf::from("custom path"), "optimized", PLUGINS.to_vec())
+        );
     }
     assert!(parse(&["--output-dir", "--optimized"]).is_err());
     assert!(parse(&["--optimized", "--optimized"]).is_err());
+    assert!(parse(&["--plugin", "missing"]).is_err());
+    assert!(parse(&["--plugin", "example", "--plugin", "example"]).is_err());
+    assert_eq!(
+        parse(&["--plugin", "example", "--plugin", "confluence"])?.2,
+        ["example", "confluence"]
+    );
     Ok(())
 }
 

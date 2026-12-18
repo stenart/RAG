@@ -18,6 +18,7 @@ enum Counter {
 pub(crate) struct Window {
     limit: usize,
     counter: Counter,
+    pub(crate) anthropic: bool,
 }
 
 impl Window {
@@ -32,6 +33,7 @@ impl Window {
             .transpose()?;
         Ok(Self {
             limit: limit.unwrap_or(cfg.context_limit),
+            anthropic: false,
             counter: match tokenizer {
                 Some(t) => Counter::Local(Box::new(t)),
                 None => Counter::Bytes,
@@ -42,6 +44,7 @@ impl Window {
     pub fn remote(limit: usize, tokenizer: RemoteTokenizer) -> Self {
         Self {
             limit,
+            anthropic: false,
             counter: Counter::Remote(tokenizer),
         }
     }
@@ -51,6 +54,12 @@ impl Window {
             Counter::Remote(t) => self.limit.min(t.limit()),
             _ => self.limit,
         }
+    }
+
+    /// Anthropic requires max_tokens >= 1. Leave that much space even when
+    /// scoring a single excerpt at the edge of the context window.
+    pub fn input_limit(&self) -> usize {
+        self.limit().saturating_sub(usize::from(self.anthropic))
     }
 
     pub fn start_batch(&self) {
@@ -81,10 +90,20 @@ impl Window {
         }
     }
 
-    // Include role boundaries, escaping and structured fields. The provider's
-    // exact private chat template isn't available from an OpenAI-style API.
     pub fn chat(&self, prompt: &Value) -> Result<usize> {
-        self.count(&prompt.to_string())?
+        if let Counter::Remote(t) = &self.counter
+            && let Some(n) = t.structured_chat(prompt)?
+        {
+            return Ok(n);
+        }
+        // Text tokenizers do not know the provider's chat template. Include
+        // role boundaries, escaping and a conservative framing allowance.
+        let text = if self.anthropic {
+            crate::http::anthropic_conversation(prompt)?.to_string()
+        } else {
+            prompt.to_string()
+        };
+        self.count(&text)?
             .checked_add(8)
             .context("chat context token count overflow")
     }

@@ -211,17 +211,26 @@ fn vector_snapshot_allows_lexical_readers_and_checks_vector_compatibility() -> R
     let base = dir.path();
     fs::create_dir(base.join("docs"))?;
     fs::write(base.join("docs/a.md"), "mistletoe")?;
-    fs::write(base.join("rag.toml"), PROJECT)?;
     let server = Server::http("127.0.0.1:0").unwrap();
-    let vector = || -> Result<Config> {
-        let mut cfg = Config::load(base.join("rag.toml"))?;
-        cfg.network.proxy = "direct".to_owned();
-        cfg.timeout_seconds = 5;
-        cfg.retrieval.mode = Mode::Vector;
-        cfg.embeddings.base_url = format!("http://{}/v1", server.server_addr());
-        cfg.embeddings.model = "compatible".into();
-        Ok(cfg)
-    };
+    fs::write(
+        base.join("rag.toml"),
+        format!(
+            r#"timeout_seconds = 5
+{PROJECT}
+[network]
+proxy = "direct"
+[retrieval]
+mode = "vector"
+[providers.mock]
+base_url = "http://{}/v1"
+[embeddings]
+provider = "mock"
+model = "compatible"
+"#,
+            server.server_addr()
+        ),
+    )?;
+    let vector = || Config::load(base.join("rag.toml"));
     let dest = base.join("vectors.sqlite3");
     let reader = || -> Result<Config> {
         let mut cfg = vector()?;

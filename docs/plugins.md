@@ -44,13 +44,15 @@ rust-rag credential list
 
 The short forms `rust-rag plugins` and `rust-rag credential` show the same lists. The plugin list shows available IDs, declared credential slots and configured instances. A package becomes an indexing source only when you enable an instance and approve its access.
 
-The credential list shows model targets and slots for enabled instances, such as `company-wiki.pat`. It identifies which targets accept `credential set` without reading secret values or opening the OS password store. For an environment binding, set the named variable in the indexing process. To store an optional token, configure its keyring binding first.
+The credential list shows shared [provider targets](providers.md), model aliases and slots for enabled instances, such as `company-wiki.pat`. Choose instance names other than `local` and `provider`, which are reserved. It identifies which targets accept `credential set` without reading secret values or opening the OS password store. For an environment binding, set the named variable in the indexing process. To store an optional token, configure its keyring binding first.
 
 For scripts, `rust-rag --json plugins list` returns the package `directory`, `available` manifests and configured `plugins`. In `rust-rag --json credential list`, filter `credentials` by `settable` to find valid `target` names. Both commands report package problems in `errors`, so check that array before relying on the inventory.
 
 ## Review and approve access
 
-Review each enabled instance in its project directory. When using an automatically discovered project file, first review the active configuration layers and run `rust-rag trust grant`.
+The [terminal interface](tui.md#approve-a-source) shows the destination, exact network permissions and credential bindings. Read to the end of the review and press **y** to approve. Any change to the reviewed scope, manifest or component requires a fresh review.
+
+From the CLI, review each enabled instance in its project directory. When using an automatically discovered project file, first review the active configuration layers and run `rust-rag trust grant`.
 
 ```sh
 rust-rag plugins inspect company-wiki
