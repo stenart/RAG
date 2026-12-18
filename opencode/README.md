@@ -124,6 +124,8 @@ The JSON response contains `context`, the initial number of `chunks` and a `skip
 
 Tool queries must contain text. `top_k` accepts 1–50 and uses `reranker.top_k` if enabled and configured, otherwise `retrieval.top_k`. Each call runs without a shell and returns JSON. The adapter limits manual tool output to 1 MiB and manual tool execution to 3 minutes, or 30 minutes for indexing. For larger jobs run `rust-rag index` in the terminal.
 
+While `rag_index` runs, OpenCode's tool status shows the current stage, processed files, percentage, new chunks, ETA when available, and error or oversized counts. Hosts that lack live tool metadata still receive the final JSON report. The plugin reads [indexing progress](../README.md#indexing-progress-and-tracing) separately from the result. It limits status updates to known stages and numeric fields. For local filenames, failure details and request timings, run `rust-rag index --trace` in the project terminal.
+
 ## Environment overrides
 
 Set these variables before starting OpenCode.
@@ -138,6 +140,7 @@ Set these variables before starting OpenCode.
 | `RUST_RAG_DB` | TOML setting | Override the index path, relative to the project root or absolute. |
 | `RUST_RAG_TOKENIZER` | TOML setting | Override the shared tokenizer JSON path, relative to the project root or absolute. |
 | `RUST_RAG_ENABLE_INDEX` | unset | Set to `1` to register `rag_index`. |
+| `RUST_RAG_PROGRESS` | `json` for `rag_index` | Set to `never` to disable live indexing status in OpenCode. |
 
 Paths inside the TOML file resolve relative to that file. Use only a trusted config. It selects which files can be indexed, where requests go, and which environment variables provide credentials. Vector and hybrid modes send document text for indexing to the embedding endpoint. Review the configured roots and excludes before enabling indexing.
 

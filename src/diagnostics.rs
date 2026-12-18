@@ -297,20 +297,46 @@ fn check_model(
         match probe() {
             Ok(()) => report.add(name, Pass, "Synthetic request and response checks passed."),
             Err(e) => {
-                let message = if let Some(err) = e.downcast_ref::<crate::tokenize::SchemaError>() {
-                    err.to_string()
-                } else if e.is::<reqwest::Error>() {
-                    "Request failed. Check connectivity, TLS trust and proxy settings.".into()
-                } else if e.is::<serde_json::Error>() {
-                    "Invalid JSON response. Check the provider's API format and routes.".into()
-                } else {
-                    "Probe failed. Check credentials, endpoint, model, tokenizer and context limit."
-                        .into()
-                };
+                let message = provider_error(&e).unwrap_or_else(||
+                    "Probe failed. Check credentials, endpoint, model, tokenizer and context limit.".into());
                 report.add(name, Error, message);
             }
         }
     }
+}
+
+fn provider_error(error: &anyhow::Error) -> Option<String> {
+    if let Some(err) = error.downcast_ref::<crate::tokenize::SchemaError>() {
+        Some(err.to_string())
+    } else if let Some(err) = error.downcast_ref::<crate::http::StatusError>() {
+        Some(format!("Model request returned HTTP {}.", err.status))
+    } else if error.is::<reqwest::Error>() {
+        Some("Request failed. Check connectivity, TLS trust and proxy settings.".into())
+    } else if error.is::<serde_json::Error>() {
+        Some("Invalid JSON response. Check the provider's API format and routes.".into())
+    } else {
+        None
+    }
+}
+
+/// A safe error for index observers. The original cause chain may contain
+/// private document paths, response data or endpoint URLs.
+pub fn index_error(error: &anyhow::Error) -> String {
+    if let Some(message) = provider_error(error) {
+        return message;
+    }
+    if error.is::<crate::trust::Untrusted>() {
+        "Project trust required. Review rust-rag --json config-path and rust-rag trust status."
+    } else if error.is::<rusqlite::Error>() {
+        "Database operation failed. Check permissions, free space and other writers."
+    } else if error.is::<std::io::Error>() {
+        "File operation failed. Check the configured paths and permissions."
+    } else if error.is::<std::str::Utf8Error>() {
+        "A document is not valid UTF-8. Check the configured extensions."
+    } else {
+        "Index failed. Run rust-rag index in a terminal for the full diagnostic."
+    }
+    .into()
 }
 
 /// Diagnose an already authorized configuration. With `online`, send a small

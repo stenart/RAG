@@ -83,6 +83,73 @@ test("opt-in indexing resolves config in a non-Git project", unix, async (t) => 
   assert.deepEqual(JSON.parse(String(output)).argv, ["--config", join(directory, "custom config.toml"), "--json", "index"])
 })
 
+async function mockIndex(t: TestContext, script: string) {
+  const { directory, context, controller, tools } = await setup(t, true)
+  const env = process.env
+  process.env = { ...env }
+  delete process.env.RUST_RAG_PROGRESS
+  t.after(() => { process.env = env })
+  await writeFile(join(directory, "mock CLI"), `#!/usr/bin/env node
+const update = { event: "index_progress", stage: "embedding", completed: 2, total: 5, percent: 40, chunks: 10,
+  elapsed_seconds: 50, eta_seconds: 75, errors: 1, oversized: 2, path: "secret filename" }
+${script}
+`)
+  const updates: Parameters<ToolContext["metadata"]>[0][] = []
+  context.metadata = update => { updates.push(update) }
+  return { index: () => tools.rag_index.execute({}, context), updates, controller, context }
+}
+
+test("index streams bounded progress with ETA and keeps traces out of tool metadata", unix, async t => {
+  const { index, updates } = await mockIndex(t, `
+    console.error("secret trace")
+    console.error(JSON.stringify({ ...update, stage: "secret event" }))
+    console.error(JSON.stringify({ ...update, errors: "secret error" }))
+    console.error(JSON.stringify({ ...update, eta_seconds: -1 }))
+    console.error("x".repeat(2 * 1024 * 1024) + JSON.stringify(update))
+    const line = JSON.stringify(update)
+    process.stderr.write(line.slice(0, 40))
+    setTimeout(() => {
+      console.error(line.slice(40))
+      process.stderr.write(JSON.stringify({ ...update, stage: "done", completed: 5, percent: 100, eta_seconds: null }))
+      console.log(JSON.stringify({ updated: 2, progress: process.env.RUST_RAG_PROGRESS }))
+    }, 20)
+  `)
+  assert.deepEqual(JSON.parse(String(await index())), { updated: 2, progress: "json" })
+  assert.equal(updates.length, 2)
+  assert.match(updates[0].title!, /embedding.*2\/5 files.*40%.*10 chunks.*ETA 1m 15s.*1 error.*2 oversized/)
+  assert.equal(updates[0].metadata?.elapsed_seconds, 50)
+  assert.equal(updates[1].metadata?.stage, "done")
+  assert.doesNotMatch(updates[1].title!, /ETA/)
+  assert.doesNotMatch(JSON.stringify(updates), /secret/)
+})
+
+test("index can turn off progress and abort during an in-flight metadata update", unix, async t => {
+  const { index, updates, controller, context } = await mockIndex(t, `
+    console.error(JSON.stringify(update))
+    if (process.env.RUST_RAG_PROGRESS === "never") console.log('{"quiet":true}')
+    else setTimeout(() => console.log("{}"), 3000)
+  `)
+  process.env.RUST_RAG_PROGRESS = "never"
+  assert.equal(String(await index()), '{"quiet":true}')
+  assert.deepEqual(updates, [])
+  delete process.env.RUST_RAG_PROGRESS
+  context.metadata = () => controller.abort()
+  await assert.rejects(index(), { name: "AbortError" })
+})
+
+test("index bounds stdout and reports failure without private diagnostics", unix, async t => {
+  const { index, updates } = await mockIndex(t, `
+    console.error(JSON.stringify({ ...update, stage: "failed" }))
+    console.error("secret CLI error")
+    if (process.env.RUST_RAG_PROGRESS === "never") console.log("x".repeat(1024 * 1024))
+    else process.exitCode = 1
+  `)
+  await assert.rejects(index(), { message: "rust-rag index failed. Run rust-rag index in a terminal for details." })
+  assert.equal(updates[0].metadata?.stage, "failed")
+  process.env.RUST_RAG_PROGRESS = "never"
+  await assert.rejects(index(), /exceeded 1 MiB/)
+})
+
 test("bounds output, handles malformed responses and surfaces stderr without argv", unix, async (t) => {
   const { tools, context } = await setup(t, true)
   const search = (query: string) => tools.rag_search.execute({ query }, context)

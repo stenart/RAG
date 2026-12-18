@@ -53,7 +53,8 @@ pub(crate) fn exclusions(cfg: &Config) -> Result<globset::GlobSet> {
     Ok(builder.build()?)
 }
 
-pub(crate) fn discover(cfg: &Config) -> Result<Plan> {
+pub(crate) fn discover(cfg: &Config, mut scanned: impl FnMut(usize, usize)) -> Result<Plan> {
+    tracing::debug!(roots = cfg.paths.roots.len(), "scanning index roots");
     let excludes = exclusions(cfg)?;
     let mut files = BTreeSet::new();
     let mut oversized = BTreeSet::new();
@@ -126,8 +127,16 @@ pub(crate) fn discover(cfg: &Config) -> Result<Plan> {
             } else {
                 files.insert(p.to_owned());
             }
+            if (files.len() + oversized.len()).is_multiple_of(256) {
+                scanned(files.len(), oversized.len());
+            }
         }
     }
+    tracing::debug!(
+        eligible = files.len(),
+        oversized = oversized.len(),
+        "scan complete"
+    );
     Ok(Plan {
         files: files.into_iter().collect(),
         oversized: oversized.into_iter().collect(),

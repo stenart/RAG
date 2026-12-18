@@ -22,6 +22,7 @@ mod http;
 mod index;
 mod injection;
 mod model;
+mod progress;
 pub mod relevance;
 mod rerank;
 mod scan;
@@ -39,6 +40,7 @@ pub use config::{Config, Mode};
 pub use fit::{FitRequest, Fitted};
 pub use index::{IndexReport, Skipped};
 pub use injection::InjectedContext;
+pub use progress::{IndexProgress, IndexStage};
 pub use scan::Plan;
 pub use search::Hit;
 
@@ -90,12 +92,27 @@ impl Rag {
 
     /// Preview eligible paths without parsing documents, writing to disk or calling models.
     pub fn plan(&self) -> Result<Plan> {
-        scan::discover(&self.config)
+        scan::discover(&self.config, |_, _| {})
     }
 
     /// Refresh the index atomically, removing files that have left the corpus.
     pub fn index(&self, options: IndexOptions) -> Result<IndexReport> {
-        index::refresh(&self.config, options.rebuild, options.skip_errors)
+        self.index_with_progress(options, |_| {})
+    }
+
+    /// Observe discovery, file and batch progress on the indexing thread.
+    /// Callbacks should return promptly. Counts are provisional until `IndexStage::Done`.
+    pub fn index_with_progress(
+        &self,
+        options: IndexOptions,
+        mut notify: impl FnMut(IndexProgress<'_>),
+    ) -> Result<IndexReport> {
+        index::refresh(
+            &self.config,
+            options.rebuild,
+            options.skip_errors,
+            &mut notify,
+        )
     }
 
     pub fn status(&self) -> Result<Status> {

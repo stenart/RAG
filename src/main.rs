@@ -1,3 +1,6 @@
+mod index_output;
+
+use index_output::ProgressMode;
 use std::{
     fs,
     io::{self, IsTerminal, Read, Write},
@@ -35,6 +38,9 @@ struct Cli {
     /// Print machine-readable results on stdout and errors on stderr.
     #[arg(long, global = true)]
     json: bool,
+    /// Trace Rust RAG operations and model request timings to stderr.
+    #[arg(long, global = true, env = "RUST_RAG_TRACE", value_parser = clap::builder::BoolishValueParser::new())]
+    trace: bool,
     #[command(subcommand)]
     command: Operation,
 }
@@ -78,6 +84,9 @@ enum Operation {
         /// Skip document extraction errors and remove any stale copies.
         #[arg(long)]
         skip_errors: bool,
+        /// Send live progress and estimated time remaining to stderr.
+        #[arg(long, value_enum, env = "RUST_RAG_PROGRESS", default_value = "auto")]
+        progress: ProgressMode,
     },
     /// Retrieve relevant passages with source locations.
     Search(Query),
@@ -246,11 +255,22 @@ fn load(cli: &Cli) -> Result<Config> {
         cfg.paths.tokenizer = Some(cwd.join(path));
     }
     cfg.validate()?;
+    tracing::debug!(files = cfg.sources().len(), "configuration loaded");
     Ok(cfg)
 }
 
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    let progress_json = matches!(
+        cli.command,
+        Operation::Index {
+            progress: ProgressMode::Json,
+            ..
+        }
+    );
+    if cli.trace {
+        index_output::enable_trace(progress_json)?;
+    }
     if let Operation::Doctor { online } = cli.command {
         let report = match load(&cli) {
             Ok(cfg) => diagnostics::doctor(cfg, online),
@@ -276,8 +296,14 @@ fn main() -> Result<ExitCode> {
             ExitCode::FAILURE
         });
     }
-    run(cli)?;
-    Ok(ExitCode::SUCCESS)
+    match run(cli) {
+        Err(error) if progress_json => {
+            let failure = serde_json::json!({"event": "index_error", "message": diagnostics::index_error(&error)});
+            let _ = writeln!(io::stderr(), "{failure}");
+            Ok(ExitCode::FAILURE)
+        }
+        result => result.map(|_| ExitCode::SUCCESS),
+    }
 }
 
 fn run(cli: Cli) -> Result<()> {
@@ -421,7 +447,11 @@ database = ".rust-rag/index.sqlite3"
         | Operation::Config(_)
         | Operation::Doctor { .. }
         | Operation::Cache(_) => unreachable!(),
-        Operation::Index { dry_run: true, .. } => {
+        Operation::Index {
+            dry_run: true,
+            progress,
+            ..
+        } => {
             let plan = rag.plan()?;
             if cli.json {
                 return print_json(&plan);
@@ -430,7 +460,12 @@ database = ".rust-rag/index.sqlite3"
                 println!("{}", path.display());
             }
             for path in &plan.oversized {
-                eprintln!("Too large: {}", path.display());
+                if progress == ProgressMode::Json {
+                    // The dry-run listing is local output. Keep stderr machine-readable.
+                    println!("Too large: {}", path.display());
+                } else {
+                    eprintln!("Too large: {}", path.display());
+                }
             }
             println!(
                 "{} eligible, {} oversized",
@@ -441,20 +476,18 @@ database = ".rust-rag/index.sqlite3"
         Operation::Index {
             rebuild,
             skip_errors,
+            progress,
             ..
         } => {
-            let report = rag.index(IndexOptions {
-                rebuild,
-                skip_errors,
-            })?;
+            let report = rag.index_with_progress(
+                IndexOptions {
+                    rebuild,
+                    skip_errors,
+                },
+                index_output::reporter(progress, cli.json),
+            )?;
             if cli.json {
                 return print_json(&report);
-            }
-            for item in &report.skipped {
-                eprintln!("Skipped {}: {}", item.path.display(), item.error);
-            }
-            for path in &report.oversized {
-                eprintln!("Too large: {}", path.display());
             }
             println!(
                 "{} updated, {} unchanged, {} removed, {} skipped, {} chunks",

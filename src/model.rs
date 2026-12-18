@@ -95,6 +95,11 @@ impl Remote {
             "{route} context limit exceeded ({cost} > {})",
             self.window.limit()
         );
+        tracing::trace!(
+            tokens = cost,
+            context_limit = self.window.limit(),
+            "checked model request"
+        );
         self.endpoint.send(route, &body)
     }
 
@@ -132,6 +137,13 @@ impl Remote {
             }
             missing.push(i);
         }
+        tracing::debug!(
+            inputs = inputs.len(),
+            cached = inputs.len() - missing.len() - duplicates.len(),
+            duplicates = duplicates.len(),
+            pending = missing.len(),
+            "embedding batch prepared"
+        );
         let mut first = 0;
         while first < missing.len() {
             let mut end = first;

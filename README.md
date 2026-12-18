@@ -45,6 +45,33 @@ The full starter uses local keyword search. A project that inherits user setting
 * `index --rebuild` processes the entire corpus. Use it if a provider replaces a model behind an unchanged model ID.
 * `status` checks the stored settings and counts. It does not rescan the source files.
 
+### Indexing progress and tracing
+
+`rust-rag index` shows live progress on stderr and writes the final report to stdout. The terminal shows the current filename, percentage, completed and eligible files, new chunks, errors, elapsed time and estimated time remaining. For example, a vector refresh might show
+
+```text
+Embedding · 25% · 30/120 files · 284 chunks written · 1 error · elapsed 40s · ETA 2m 00s · handbook.pdf
+```
+
+The ETA starts after the first file or partial batch. It uses average processing time per file, with partial credit for finished sections and batches within a file. Scanning and setup time are excluded. Mixed file sizes, unchanged files, cache hits and provider latency can change the estimate. Updates follow work events, so the display pauses during a single slow extraction or network call. The CLI limits routine updates to about once per second and reports significant transitions immediately.
+
+* The completed count includes unchanged files and skipped extraction errors. Oversized files are counted separately. The live chunk count covers writes in this run. The final report counts all chunks in the index.
+* Skipped files and reasons appear immediately in the terminal. With `--skip-errors`, indexing continues past extraction errors. A fatal failure exits nonzero and preserves the previous committed index. Only a successful commit reaches 100%.
+* Use `--trace` or `RUST_RAG_TRACE=1` for detailed timings, file numbers, extraction and chunk counts, embedding cache activity, token budgets and HTTP status codes. Trace events omit document text, keys, filenames, model IDs and URLs. Normal terminal progress and error messages can include local paths and provider details. Review logs before sharing them.
+
+```sh
+rust-rag index --trace
+rust-rag index --progress never
+rust-rag --json index --progress always
+rust-rag --json index --progress json --trace 2>index-events.jsonl
+```
+
+Set `--progress` or `RUST_RAG_PROGRESS` to `auto` (default), `always`, `never` or `json`. The default hides progress when `--json` is active. `always` shows terminal progress with either output format. `never` suppresses progress and preserves error reporting. The dry run only lists planned files.
+
+For scripts, `--json index --progress json` keeps a single final JSON report on stdout. Read stderr line by line and select `event = "index_progress"` for the stage, `completed`, `total`, `percent`, `chunks`, `errors`, `oversized`, `elapsed_seconds` and `eta_seconds` (null when unavailable). During scanning, `total` is the number found so far. A fatal error produces a redacted `index_error` record. When enabled, trace records on this stream are JSON too. Redirect logs outside the indexed roots.
+
+Rust callers can use `rag.index_with_progress(options, |progress| { /* update UI */ })`. The callback runs synchronously. Paths and file warnings are available to the callback but excluded from serialized progress. The library emits `tracing` events and leaves subscriber setup to the caller.
+
 ### Configuration discovery
 
 The CLI and OpenCode **merge configuration files by default**. Run `rust-rag --json config-path` to see `configs` in the order they apply, from lowest to highest priority. The result also includes the primary path in `config` (or `null`) and a `requires_trust` flag. Plain `rust-rag config-path` shows just the primary path. Neither command reads API keys, opens an index or calls a model.

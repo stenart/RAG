@@ -227,6 +227,7 @@ impl RemoteTokenizer {
                 return Err(schema_error(status, field, expected).into());
             };
             // Retry the same text on the same origin and route exactly once.
+            tracing::debug!(field = name, "retrying tokenizer after HTTP 422");
             field = name;
             response = send(field)?;
         }

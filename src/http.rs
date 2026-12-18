@@ -1,5 +1,8 @@
 //! Transport shared by model calls and their same-origin tokenizer requests.
-use std::{io::Read, time::Duration};
+use std::{
+    io::Read,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, ensure};
 use reqwest::{
@@ -12,6 +15,26 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{Config, config::Model, credentials};
+
+/// Keep the HTTP code available to redacted reports without parsing a message.
+#[derive(Debug)]
+pub(crate) struct StatusError {
+    pub status: reqwest::StatusCode,
+    route: String,
+    model: String,
+}
+
+impl std::fmt::Display for StatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} returned HTTP {} for model {}",
+            self.route, self.status, self.model
+        )
+    }
+}
+
+impl std::error::Error for StatusError {}
 
 pub(crate) struct Endpoint {
     client: Client,
@@ -83,18 +106,36 @@ impl Endpoint {
         if let Some(key) = &self.key {
             req = req.bearer_auth(key.as_str());
         }
-        req.send()
-            .with_context(|| format!("request to {route} failed"))
+        // Only record fixed operation names. The route for a remote tokenizer
+        // is user-configurable and can include a private gateway prefix.
+        let operation = if route.starts_with('/') {
+            "tokenize"
+        } else {
+            route
+        };
+        let started = Instant::now();
+        tracing::debug!(section = %self.section, operation, "sending model request");
+        let response = req.send();
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match &response {
+            Ok(reply) => tracing::debug!(section = %self.section, operation,
+                status = reply.status().as_u16(), elapsed_ms, "received response headers"),
+            Err(e) => tracing::error!(section = %self.section, operation, elapsed_ms,
+                timeout = e.is_timeout(), "model request failed"),
+        }
+        response.with_context(|| format!("request to {route} failed"))
     }
 
     pub fn decode<T: DeserializeOwned>(&self, route: &str, response: Response) -> Result<T> {
         // Never echo arbitrary server error bodies, which may contain inputs or secrets.
-        ensure!(
-            response.status().is_success(),
-            "{route} returned HTTP {} for model {}",
-            response.status(),
-            self.model
-        );
+        if !response.status().is_success() {
+            return Err(StatusError {
+                status: response.status(),
+                route: route.to_owned(),
+                model: self.model.clone(),
+            }
+            .into());
+        }
         const LIMIT: u64 = 64 * 1024 * 1024;
         let mut bytes = vec![];
         response.take(LIMIT + 1).read_to_end(&mut bytes)?;

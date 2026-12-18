@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -9,6 +9,7 @@ use crate::{
     config::Config,
     extract::read_bytes,
     model::Remote,
+    progress::{IndexProgress, IndexStage, Progress},
     scan, store,
 };
 
@@ -36,13 +37,20 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn insert(&mut self, file_id: i64, location: &str, chunks: &[Chunk]) -> Result<()> {
+    fn insert(
+        &mut self,
+        file_id: i64,
+        location: &str,
+        chunks: &[Chunk],
+        mut batch_update: impl FnMut(IndexStage, usize),
+    ) -> Result<()> {
         let mut stmt = self.db.prepare_cached(
             "INSERT INTO chunks(file_id, location, start_line, end_line, text, embedding)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for batch in chunks.chunks(self.batch_size) {
             let vectors = if let Some(remote) = &self.remote {
+                batch_update(IndexStage::Embedding, 0);
                 let inputs: Vec<_> = batch.iter().map(|c| c.text.as_str()).collect();
                 Some(remote.embed(&inputs, &mut self.dimension)?)
             } else {
@@ -61,16 +69,72 @@ impl Writer<'_> {
                     blob
                 ])?;
             }
+            batch_update(IndexStage::Writing, batch.len());
         }
         Ok(())
     }
 }
 
-pub(crate) fn refresh(cfg: &Config, rebuild: bool, skip_errors: bool) -> Result<IndexReport> {
+pub(crate) fn refresh(
+    cfg: &Config,
+    rebuild: bool,
+    skip_errors: bool,
+    notify: &mut dyn FnMut(IndexProgress<'_>),
+) -> Result<IndexReport> {
+    let _span =
+        tracing::info_span!("index", rebuild, skip_errors, vectors = cfg.vectors()).entered();
+    let mut progress = Progress::new(notify);
+    tracing::info!("starting index refresh");
+    // Run in a separate frame so a failed transaction is dropped before we
+    // notify the observer. No successful completion is emitted before commit.
+    let result = run(cfg, rebuild, skip_errors, &mut progress);
+    match &result {
+        Ok(report) => {
+            tracing::info!(
+                updated = report.updated,
+                unchanged = report.unchanged,
+                removed = report.removed,
+                skipped = report.skipped.len(),
+                chunks = report.chunks,
+                "index committed"
+            );
+            progress.update(IndexStage::Done, None, None);
+        }
+        Err(_) => {
+            tracing::error!(stage = ?progress.stage, completed = progress.completed,
+                total = progress.total, "index refresh failed");
+            progress.errors += 1;
+            progress.update(IndexStage::Failed, None, None);
+        }
+    }
+    result
+}
+
+fn run(
+    cfg: &Config,
+    rebuild: bool,
+    skip_errors: bool,
+    progress: &mut Progress<'_>,
+) -> Result<IndexReport> {
+    progress.update(IndexStage::Scanning, None, None);
     let bytes = cfg.tokenizer_bytes()?;
     let signature = cfg.signature(bytes.as_deref())?;
     let chunker = Chunker::new(bytes.as_deref(), cfg.chunking.size, cfg.chunking.overlap)?;
-    let plan = scan::discover(cfg)?;
+    let plan = scan::discover(cfg, |eligible, oversized| {
+        progress.total = eligible;
+        progress.oversized = oversized;
+        progress.update(IndexStage::Scanning, None, None);
+    })?;
+    progress.total = plan.files.len();
+    progress.oversized = plan.oversized.len();
+    progress.update(IndexStage::Preparing, None, None);
+    for path in &plan.oversized {
+        progress.update(
+            IndexStage::Preparing,
+            Some(path),
+            Some("exceeds files.max_bytes"),
+        );
+    }
     let remote = cfg
         .vectors()
         .then(|| Remote::for_index(cfg, rebuild))
@@ -94,7 +158,17 @@ pub(crate) fn refresh(cfg: &Config, rebuild: bool, skip_errors: bool) -> Result<
         ..Default::default()
     };
 
+    tracing::debug!(
+        reuse,
+        previous_files = old.len(),
+        "index transaction opened"
+    );
+    progress.start_files();
     for path in plan.files {
+        let _file = tracing::debug_span!("file", number = progress.completed + 1).entered();
+        let started = Instant::now();
+        progress.update(IndexStage::Indexing, Some(&path), None);
+        tracing::debug!("reading file");
         let name = path.to_str().context("non-UTF-8 path")?;
         let source = scan::read_limited(&path, cfg.files.max_bytes)
             .with_context(|| format!("cannot read {name}"))?;
@@ -102,19 +176,23 @@ pub(crate) fn refresh(cfg: &Config, rebuild: bool, skip_errors: bool) -> Result<
         if reuse && old.get(name) == Some(&digest) {
             old.remove(name);
             report.unchanged += 1;
+            tracing::debug!("unchanged");
+            progress.finish_file(&path, None);
             continue;
         }
+        tracing::debug!(bytes = source.len(), "extracting document");
         let sections = match read_bytes(&path, &source) {
             Ok(sections) => sections,
             Err(error) if skip_errors => {
                 // Leave this path in 'old' so stale chunks cannot survive.
-                report.skipped.push(Skipped {
-                    path,
-                    error: format!("{error:#}"),
-                });
+                let error = format!("{error:#}");
+                tracing::warn!("skipping document after extraction error");
+                progress.finish_file(&path, Some(&error));
+                report.skipped.push(Skipped { path, error });
                 continue;
             }
             Err(error) => {
+                tracing::error!("document extraction failed");
                 return Err(error).with_context(|| {
                     format!(
                         "cannot extract {name} (use --skip-errors to omit unreadable documents)"
@@ -130,16 +208,54 @@ pub(crate) fn refresh(cfg: &Config, rebuild: bool, skip_errors: bool) -> Result<
             [name, &digest],
         )?;
         let file_id = tx.last_insert_rowid();
-        for section in sections {
+        let section_count = sections.len();
+        let before = progress.chunks;
+        for (section_index, section) in sections.into_iter().enumerate() {
             let chunks = chunker
                 .split(&section.text)
                 .with_context(|| format!("cannot chunk {name}"))?;
+            tracing::trace!(
+                section = section_index + 1,
+                chunks = chunks.len(),
+                "split section"
+            );
+            let mut written = 0;
             writer
-                .insert(file_id, &section.location, &chunks)
-                .with_context(|| format!("cannot index {name}"))?;
+                .insert(file_id, &section.location, &chunks, |stage, count| {
+                    // There is no batch for an empty section.
+                    written += count;
+                    progress.chunks += count;
+                    progress.fraction = (section_index as f64
+                        + written as f64 / chunks.len() as f64)
+                        / section_count as f64;
+                    // finish_file will report the final batch with the file
+                    // included in the completed count.
+                    if progress.fraction < 1.0 {
+                        progress.update(stage, Some(&path), None);
+                    }
+                })
+                .with_context(|| {
+                    format!(
+                        "cannot index {name} (section {}, {} chunks written in section)",
+                        section_index + 1,
+                        written
+                    )
+                })?;
         }
         report.updated += 1;
+        tracing::debug!(
+            sections = section_count,
+            chunks = progress.chunks - before,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "file staged"
+        );
+        progress.finish_file(&path, None);
     }
+    progress.update(IndexStage::Committing, None, None);
+    tracing::debug!(
+        removed = old.len(),
+        "pruning stale files and committing index"
+    );
     for path in old.keys() {
         tx.execute("DELETE FROM files WHERE path = ?1", [path])?;
     }
