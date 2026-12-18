@@ -42,7 +42,7 @@ fn resolve_entity(name: &str) -> Option<&'static str> {
 
 // A page is an XML fragment. Confluence can omit the ac: and ri: namespace
 // declarations, so both tag and attribute matching use the local name.
-fn attribute(tag: &BytesStart<'_>, keys: &[&[u8]]) -> Result<Option<String>, &'static str> {
+fn attribute(tag: &BytesStart<'_>, keys: &[&str]) -> Result<Option<String>, &'static str> {
     for (n, attr) in tag.attributes().enumerate() {
         if n >= 128 {
             return Err(INVALID);
@@ -50,8 +50,7 @@ fn attribute(tag: &BytesStart<'_>, keys: &[&[u8]]) -> Result<Option<String>, &'s
         let attr = attr.map_err(|_| INVALID)?;
         if keys.contains(&attr.key.local_name().as_ref()) {
             // HTML entity replacements are literal. Decode them exactly once.
-            let value = tag.decoder().decode(&attr.value).map_err(|_| INVALID)?;
-            return unescape_with(&value, resolve_entity)
+            return unescape_with(&attr.value, resolve_entity)
                 .map(|s| Some(s.into_owned()))
                 .map_err(|_| INVALID);
         }
@@ -148,14 +147,12 @@ impl Page {
         let name = tag.local_name();
         let name = name.as_ref();
         Ok(match name {
-            b"head" | b"template" | b"iframe" | b"object" | b"task-id" | b"task-uuid" => {
+            "head" | "template" | "iframe" | "object" | "task-id" | "task-uuid" => Element::Hidden,
+            _ if name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style") => {
                 Element::Hidden
             }
-            _ if name.eq_ignore_ascii_case(b"script") || name.eq_ignore_ascii_case(b"style") => {
-                Element::Hidden
-            }
-            b"structured-macro" | b"macro" => {
-                if attribute(tag, &[b"name"])?.is_some_and(|s| {
+            "structured-macro" | "macro" => {
+                if attribute(tag, &["name"])?.is_some_and(|s| {
                     s.trim().eq_ignore_ascii_case("html")
                         || s.trim().eq_ignore_ascii_case("html-include")
                 }) {
@@ -164,33 +161,33 @@ impl Page {
                 self.block();
                 Element::Block
             }
-            b"parameter" if attribute(tag, &[b"name"])?.as_deref() != Some("title") => {
+            "parameter" if attribute(tag, &["name"])?.as_deref() != Some("title") => {
                 Element::Hidden
             }
-            b"pre" | b"plain-text-body" => {
+            "pre" | "plain-text-body" => {
                 self.block();
                 self.pre += 1;
                 Element::Pre
             }
-            b"p" | b"div" | b"h1" | b"h2" | b"h3" | b"h4" | b"h5" | b"h6" | b"br" | b"hr"
-            | b"ul" | b"ol" | b"dt" | b"dd" | b"blockquote" | b"section" | b"layout-cell"
-            | b"rich-text-body" | b"parameter" | b"caption" | b"task-status" => {
+            "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "br" | "hr" | "ul" | "ol"
+            | "dt" | "dd" | "blockquote" | "section" | "layout-cell" | "rich-text-body"
+            | "parameter" | "caption" | "task-status" => {
                 self.block();
                 Element::Block
             }
-            b"li" | b"task" => {
+            "li" | "task" => {
                 self.gap = "\n- ";
                 Element::Block
             }
-            b"table" | b"tr" => {
+            "table" | "tr" => {
                 self.gap = "\n";
                 Element::Block
             }
-            b"td" | b"th" => Element::Cell,
-            b"link" | b"a" | b"image" | b"img" => {
-                let fallback = attribute(tag, &[b"alt", b"title", b"anchor"])?;
+            "td" | "th" => Element::Cell,
+            "link" | "a" | "image" | "img" => {
+                let fallback = attribute(tag, &["alt", "title", "anchor"])?;
                 let fallback = match fallback {
-                    None if name == b"a" => attribute(tag, &[b"href"])?.and_then(link_path),
+                    None if name == "a" => attribute(tag, &["href"])?.and_then(link_path),
                     other => other,
                 };
                 Element::Link {
@@ -198,12 +195,12 @@ impl Page {
                     fallback,
                 }
             }
-            b"page" | b"blog-post" | b"attachment" | b"url" | b"user" => {
+            "page" | "blog-post" | "attachment" | "url" | "user" => {
                 let target = match name {
-                    b"url" => attribute(tag, &[b"value"])?.and_then(link_path),
-                    b"attachment" => attribute(tag, &[b"filename"])?,
-                    b"user" => attribute(tag, &[b"display-name"])?,
-                    _ => attribute(tag, &[b"content-title"])?,
+                    "url" => attribute(tag, &["value"])?.and_then(link_path),
+                    "attachment" => attribute(tag, &["filename"])?,
+                    "user" => attribute(tag, &["display-name"])?,
+                    _ => attribute(tag, &["content-title"])?,
                 };
                 if let Some(Element::Link { fallback, .. }) = self.stack.last_mut() {
                     if fallback.is_none() {
@@ -259,14 +256,13 @@ pub fn render(storage: &str) -> Result<String, String> {
             Event::Eof if page.stack.is_empty() => return Ok(page.text),
             Event::Eof => return Err(INVALID.into()),
             _ if page.hidden() => continue,
-            Event::Text(s) => page.write(&s.xml11_content().map_err(|_| INVALID)?),
-            Event::CData(s) => page.write(&s.xml11_content().map_err(|_| INVALID)?),
+            Event::Text(s) => page.write(&s.xml11_content()),
+            Event::CData(s) => page.write(&s.xml11_content()),
             Event::GeneralRef(entity) => {
                 if let Some(ch) = entity.resolve_char_ref().map_err(|_| INVALID)? {
                     page.write(ch.encode_utf8(&mut [0; 4]));
                 } else {
-                    let name = entity.decode().map_err(|_| INVALID)?;
-                    page.write(resolve_entity(&name).ok_or(INVALID)?);
+                    page.write(resolve_entity(&entity).ok_or(INVALID)?);
                 }
             }
             _ => {}

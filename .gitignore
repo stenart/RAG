@@ -2,6 +2,8 @@
 /plugins/confluence/target/
 /plugins/target/
 *.wasm
+*.profraw
+*.profdata
 /plugins/confluence/manifest.toml
 /plugins/github-wiki/manifest.toml
 /plugins/example/manifest.toml

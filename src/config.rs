@@ -760,7 +760,7 @@ impl Config {
                 &self.embeddings.model,
             )
         });
-        let digest = tokenizer.map(|bytes| blake3::hash(bytes).to_hex().to_string());
+        let digest = tokenizer.map(crate::chunk::tokenizer_signature);
         let bytes = serde_json::to_vec(&(
             1,
             crate::portable::signature_roots(self)?,

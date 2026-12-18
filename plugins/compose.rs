@@ -1,6 +1,8 @@
 //! Build source plugins, link components with WAC and install packages on disk.
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -41,11 +43,11 @@ fn guest_flags(root: &Path) -> String {
     flags
 }
 
-fn build_guests(root: &Path) -> Result<Vec<Value>> {
+fn build_guests(root: &Path, profile: &str) -> Result<Vec<Value>> {
     // Let Cargo resolve the actual output paths, including a custom target directory.
     let output = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .env("CARGO_ENCODED_RUSTFLAGS", guest_flags(root))
-        .args(["build", "--locked", "--release", "--manifest-path"])
+        .args(["build", "--locked", "--profile", profile, "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([
             "--target",
@@ -107,19 +109,31 @@ fn compose_confluence(artifacts: &[Value]) -> Result<Vec<u8>> {
     Ok(graph.encode(EncodeOptions::default())?)
 }
 
-fn output_dir() -> Result<PathBuf> {
-    let mut args = env::args_os().skip(1);
-    let Some(flag) = args.next() else {
-        return Ok(PathBuf::from("plugins"));
-    };
-    const USAGE: &str = "Usage: source-build [--output-dir PATH]";
-    if flag == "--help" || flag == "-h" {
-        println!("{USAGE}\nDefault output directory: ./plugins");
-        std::process::exit(0);
+fn build_options(mut args: impl Iterator<Item = OsString>) -> Result<(PathBuf, &'static str)> {
+    const USAGE: &str = "Usage: source-build [--optimized] [--output-dir PATH]";
+    let mut profile = "release";
+    let mut output = None;
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--optimized") if profile == "release" => profile = "optimized",
+            Some("--output-dir") if output.is_none() => {
+                let path = args.next().context(USAGE)?;
+                ensure!(
+                    !path.is_empty() && !path.as_encoded_bytes().starts_with(b"--"),
+                    USAGE
+                );
+                output = Some(PathBuf::from(path));
+            }
+            Some("--help" | "-h") => {
+                println!(
+                    "{USAGE}\nDefault output directory: ./plugins\nUse --optimized for speed and fat LTO. The default release profile favors size."
+                );
+                std::process::exit(0);
+            }
+            _ => anyhow::bail!(USAGE),
+        }
     }
-    let path = args.next().filter(|v| !v.is_empty()).context(USAGE)?;
-    ensure!(flag == "--output-dir" && args.next().is_none(), USAGE);
-    Ok(path.into())
+    Ok((output.unwrap_or_else(|| PathBuf::from("plugins")), profile))
 }
 
 fn ensure_directory(path: &Path) -> Result<()> {
@@ -190,7 +204,7 @@ fn install(output: &Path, name: &str, bytes: &[u8]) -> Result<()> {
         "expected exactly one {HASH} in {}",
         template.display()
     );
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(bytes));
     let rendered = header + &text.replace(HASH, &digest);
     publish(&path, bytes)?;
     publish(&manifest, rendered.as_bytes())?;
@@ -218,13 +232,28 @@ fn save(output: &Path, name: &str, bytes: Vec<u8>) -> Result<()> {
 }
 
 fn main() -> Result<()> {
-    let output = output_dir()?;
+    let (output, profile) = build_options(env::args_os().skip(1))?;
     ensure_directory(&output)?;
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let artifacts = build_guests(root)?;
+    let artifacts = build_guests(root, profile)?;
     save(&output, "confluence", compose_confluence(&artifacts)?)?;
     save(&output, "github-wiki", encode(&artifacts, "github_wiki")?)?;
     save(&output, "example", encode(&artifacts, "example")?)?;
+    Ok(())
+}
+
+#[test]
+fn optimized_guest_profile_is_opt_in_and_independent_of_destination() -> Result<()> {
+    let parse = |args: &[&str]| build_options(args.iter().map(OsString::from));
+    assert_eq!(parse(&[])?, (PathBuf::from("plugins"), "release"));
+    for args in [
+        ["--optimized", "--output-dir", "custom path"],
+        ["--output-dir", "custom path", "--optimized"],
+    ] {
+        assert_eq!(parse(&args)?, (PathBuf::from("custom path"), "optimized"));
+    }
+    assert!(parse(&["--output-dir", "--optimized"]).is_err());
+    assert!(parse(&["--optimized", "--optimized"]).is_err());
     Ok(())
 }
 
@@ -237,7 +266,10 @@ fn rebuild_refreshes_digest_and_protects_unmanaged_files() -> Result<()> {
     for bytes in [b"first".as_slice(), b"second"] {
         install(&output, "example", bytes)?;
         assert_eq!(fs::read(&component)?, bytes);
-        let expected = format!("component_sha256 = \"{:x}\"", Sha256::digest(bytes));
+        let expected = format!(
+            "component_sha256 = \"{}\"",
+            hex::encode(Sha256::digest(bytes))
+        );
         assert!(fs::read_to_string(&manifest)?.contains(&expected));
     }
 

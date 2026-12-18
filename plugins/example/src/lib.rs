@@ -15,7 +15,7 @@ fn note(settings: &str) -> Result<(Item, Vec<u8>), String> {
         title: "Example note".into(),
         location: "Example note".into(),
         url: "https://example.invalid/note".into(),
-        revision: format!("{:x}", Sha256::digest(message.as_bytes())),
+        revision: hex::encode(Sha256::digest(message.as_bytes())),
         format: "text".into(),
         size: Some(message.len() as u64),
         data: serde_json::json!({}),

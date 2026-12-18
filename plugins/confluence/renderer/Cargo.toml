@@ -9,8 +9,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-html-escape = "0.3"
-quick-xml = "0.41.0"
+html-escape = "0.3.1"
+quick-xml = "0.42.0"
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 wit-bindgen.workspace = true

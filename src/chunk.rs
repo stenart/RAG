@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, ensure};
-use tokenizers::Tokenizer;
+use tokenizers::{EncodeOptions, Tokenizer};
 
 // Bound tokenizer working memory even for very long, minified source files.
 const BLOCK_BYTES: usize = 32 * 1024;
@@ -19,7 +19,7 @@ fn with_indent(text: &str, position: usize) -> usize {
 }
 
 pub(crate) struct Chunker {
-    tokenizer: Option<Tokenizer>,
+    tokenizer: Option<LocalTokenizer>,
     size: usize,
     overlap: usize,
 }
@@ -30,15 +30,65 @@ pub struct Chunk {
     pub end_line: usize,
 }
 
-pub(crate) fn load_tokenizer(json: &[u8]) -> Result<Tokenizer> {
-    let mut tokenizer = Tokenizer::from_bytes(json)
-        .map_err(|e| anyhow!("invalid Hugging Face tokenizer JSON: {e}"))?;
-    // Both indexing and budgeting must see the entire input.
-    tokenizer
-        .with_padding(None)
-        .with_truncation(None)
-        .map_err(|e| anyhow!("disabling tokenizer truncation: {e}"))?;
-    Ok(tokenizer)
+// Invalidate old offset-based windows and suspended runs only for indexes
+// that actually split with a local tokenizer.
+pub(crate) fn tokenizer_signature(json: &[u8]) -> String {
+    format!("measured-v1:{}", blake3::hash(json))
+}
+
+pub(crate) struct LocalTokenizer(Tokenizer);
+
+pub(crate) fn load_tokenizer(json: &[u8]) -> Result<LocalTokenizer> {
+    tokenizers::from_bytes(json)
+        .map(LocalTokenizer)
+        .map_err(|e| anyhow!("invalid Hugging Face tokenizer JSON: {e}"))
+}
+
+impl LocalTokenizer {
+    pub fn count(&self, text: &str, special: bool) -> Result<usize> {
+        // Both indexing and budgeting must see the entire, unpadded input.
+        let options = EncodeOptions::default()
+            .without_padding()
+            .without_truncation()
+            .with_add_special_tokens(special);
+        let mut ids = Vec::with_capacity(text.len() / 4);
+        self.0
+            .encode_into(text, &options, &mut ids)
+            .map_err(|e| anyhow!("tokenization failed: {e}"))?;
+        Ok(ids.len())
+    }
+
+    // Tokenizers 1.x returns IDs without offsets. Measure original UTF-8
+    // slices so normalization never rewrites source text or line numbers.
+    // Grow the probe for sparse encodings, then bisect. BPE merges need
+    // not be monotone, so only return a span we actually measured.
+    fn fitted_bytes(&self, text: &str, limit: usize, suffix: bool) -> Result<usize> {
+        if limit == 0 || text.is_empty() {
+            return Ok(0);
+        }
+        let slice = |n: usize| {
+            if suffix {
+                &text[text.ceil_char_boundary(text.len() - n)..]
+            } else {
+                &text[..text.floor_char_boundary(n)]
+            }
+        };
+        let (mut low, mut high) = (0, text.len() + 1);
+        let mut probe = limit.saturating_mul(4).min(text.len());
+        while low + 1 < high {
+            if self.count(slice(probe), false)? <= limit {
+                low = probe;
+            } else {
+                high = probe;
+            }
+            probe = if high > text.len() {
+                (low * 2).min(text.len())
+            } else {
+                low + (high - low) / 2
+            };
+        }
+        Ok(slice(low).len())
+    }
 }
 
 impl Chunker {
@@ -50,25 +100,6 @@ impl Chunker {
             size,
             overlap,
         })
-    }
-
-    fn token_starts(&self, block: &str, base: usize, starts: &mut Vec<usize>) -> Result<()> {
-        if let Some(t) = &self.tokenizer {
-            let encoding = t
-                .encode(block, false)
-                .map_err(|e| anyhow!("tokenization failed: {e}"))?;
-            // Slice the original text instead of decoding possibly normalized tokens.
-            // Keep gaps, including prefixes removed by the tokenizer's normalizer.
-            starts.push(base);
-            let mut last = 0;
-            for &(offset, _) in encoding.get_offsets().iter().skip(1) {
-                last = last.max(block.floor_char_boundary(offset));
-                starts.push(base + last);
-            }
-        } else {
-            starts.extend(block.char_indices().map(|(i, _)| base + i));
-        }
-        Ok(())
     }
 
     pub fn split(&self, text: &str) -> Result<Vec<Chunk>> {
@@ -85,10 +116,11 @@ impl Chunker {
             if raw.is_empty() {
                 return Ok(());
             }
-            let start = with_indent(text, to - raw.len()).max(to.saturating_sub(2 * BLOCK_BYTES));
+            let start = with_indent(text, to - raw.len())
+                .max(text.ceil_char_boundary(to.saturating_sub(2 * BLOCK_BYTES)));
             let value = text[start..to].trim_end();
             let span = (start, value.len());
-            // Byte-level tokenizers can assign multiple tokens to one Unicode scalar.
+            // Adjacent overlapping windows can trim to the same source span.
             if last_span != Some(span) {
                 last_span = Some(span);
                 line += text[previous..start].matches('\n').count();
@@ -102,6 +134,27 @@ impl Chunker {
             Ok(())
         };
 
+        if let Some(tokenizer) = &self.tokenizer {
+            let mut from = 0;
+            while from < text.len() {
+                let end = text.floor_char_boundary(from + 2 * BLOCK_BYTES);
+                let block = &text[from..end];
+                // A single Unicode scalar can consume multiple byte-level
+                // tokens. Always advance by at least one complete scalar.
+                let width = tokenizer
+                    .fitted_bytes(block, self.size, false)?
+                    .max(block.ceil_char_boundary(1));
+                let to = from + width;
+                emit(from, to)?;
+                if to == text.len() {
+                    break;
+                }
+                let overlap = tokenizer.fitted_bytes(&text[from..to], self.overlap, true)?;
+                from = if overlap < width { to - overlap } else { to };
+            }
+            return Ok(chunks);
+        }
+
         let mut starts = Vec::new();
         let mut base = 0;
         while base < text.len() {
@@ -113,14 +166,13 @@ impl Chunker {
                     end = tail + i;
                 }
             }
-            self.token_starts(&text[base..end], base, &mut starts)?;
+            starts.extend(text[base..end].char_indices().map(|(i, _)| base + i));
             let mut first = 0;
             while starts.len() - first > self.size {
                 emit(starts[first], starts[first + self.size])?;
                 first += self.size - self.overlap;
             }
-            // Carry the unfinished window across blocks. Force a break for very
-            // sparse tokenizers so a single chunk never grows past two blocks.
+            // Carry the unfinished character window across at most two blocks.
             starts.drain(..first);
             if end == text.len() || starts[0] < base {
                 emit(starts[0], end)?;
@@ -145,6 +197,19 @@ mod tests {
         "pre_tokenizer": {"type":"WhitespaceSplit"},
         "model": {"type":"WordLevel","unk_token":"[UNK]","vocab":{"[UNK]":0}}
     }"#;
+
+    #[test]
+    fn token_counts_ignore_padding_and_truncation_and_respect_specials() -> Result<()> {
+        let mut config: serde_json::Value = serde_json::from_slice(WORDS)?;
+        config["model"]["vocab"] = serde_json::json!({"[UNK]":0, "[CLS]":1, "[SEP]":2});
+        config["post_processor"] = serde_json::json!({
+            "type":"BertProcessing", "cls":["[CLS]",1], "sep":["[SEP]",2]
+        });
+        let tokenizer = load_tokenizer(&serde_json::to_vec(&config)?)?;
+        assert_eq!(tokenizer.count("one two three", false)?, 3);
+        assert_eq!(tokenizer.count("one two three", true)?, 5);
+        Ok(())
+    }
 
     #[test]
     fn json_windows_keep_original_spelling_lines_and_tail() -> Result<()> {

@@ -165,10 +165,8 @@ CREATE TABLE IF NOT EXISTS index_policy(id INTEGER PRIMARY KEY CHECK(id=1),chunk
 CREATE TABLE IF NOT EXISTS skipped_sources(source TEXT,identity TEXT,digest TEXT,PRIMARY KEY(source,identity));";
 
 fn recipe(cfg: &Config, bytes: Option<&[u8]>) -> Result<[String; 3]> {
-    let chunks = serde_json::to_vec(&(
-        &cfg.chunking,
-        bytes.map(|b| blake3::hash(b).to_hex().to_string()),
-    ))?;
+    let chunks =
+        serde_json::to_vec(&(&cfg.chunking, bytes.map(crate::chunk::tokenizer_signature)))?;
     let model = serde_json::to_vec(&cfg.vectors().then_some((
         cfg.embeddings.base_url.trim_end_matches('/'),
         &cfg.embeddings.model,

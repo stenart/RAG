@@ -46,10 +46,16 @@ pub(crate) struct Endpoint {
 }
 
 pub(crate) fn client(settings: &Config, direct: bool) -> Result<Client> {
-    // Native trust roots and normal certificate + hostname verification
-    // apply to both the server and TLS connections to an HTTPS proxy.
+    // Reqwest 0.13 uses the platform certificate verifier. Keep the existing
+    // ring backend unless the embedding process already chose a provider.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[expect(
+            deprecated,
+            reason = "retain ring and its existing cross-platform TLS support"
+        )]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
     let builder = Client::builder()
-        .tls_built_in_native_certs(true)
         .timeout(Duration::from_secs(settings.timeout_seconds))
         .redirect(Policy::none());
     let client = match settings.network.proxy.as_str() {

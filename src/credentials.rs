@@ -1,9 +1,9 @@
 //! Obtain a model's bearer key only when building that model's client.
 //! The CLI can manage platform entries, but never displays their contents.
-use std::env;
+use std::{env, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, ensure};
-use keyring::{Entry, Error};
+use keyring_core::{CredentialStore, Entry, Error};
 use reqwest::Url;
 use zeroize::Zeroizing;
 
@@ -11,6 +11,39 @@ use crate::config::Model;
 
 /// A named entry in the platform password store. Only the account label lives in TOML.
 pub struct StoredKey(Entry);
+
+// Select a store only for an actual credential operation. Using an explicit
+// store also leaves the embedding application's default keyring untouched.
+fn native_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    #[cfg(target_os = "windows")]
+    {
+        // Preserve the existing Windows Credential Manager target "account.service".
+        Ok(windows_native_keyring_store::Store::new()?)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(apple_native_keyring_store::keychain::Store::new()?)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        Ok(apple_native_keyring_store::protected::Store::new()?)
+    }
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    {
+        Ok(dbus_secret_service_keyring_store::Store::new()?)
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    )))]
+    {
+        Err(Error::NoDefaultStore)
+    }
+}
 
 // Keep a different base URL from reusing a credential, even if a project
 // supplies the same account name. Preserve path case even on Windows, where
@@ -82,8 +115,7 @@ impl StoredKey {
             url.scheme() == "https" || loopback(url),
             "OS credentials require HTTPS except for a loopback model server"
         );
-        // keyring-rs uses a mock store on unsupported targets. Never let a user
-        // believe a write persisted if the OS has no compiled backend.
+        // Check platform support without connecting to a credential service.
         ensure!(
             cfg!(any(
                 target_os = "windows",
@@ -100,7 +132,8 @@ impl StoredKey {
 
     fn open(model: &Model, section: &str, url: &Url) -> Result<Self> {
         let account = Self::account(model, section, url)?;
-        Entry::new(&service(url, account), account)
+        let store = native_store().map_err(store_error)?;
+        Entry::new_in_store(&store, &service(url, account), account)
             .map(Self)
             .map_err(store_error)
     }
@@ -151,12 +184,12 @@ pub(crate) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use keyring::mock::MockCredential;
 
     #[test]
     fn stored_key_lifecycle_validates_before_replacing() -> Result<()> {
         // This mock is scoped to the entry, never installed as a global backend.
-        let key = StoredKey(Entry::new_with_credential(Box::<MockCredential>::default()));
+        let store: Arc<CredentialStore> = keyring_core::mock::Store::new()?;
+        let key = StoredKey(Entry::new_in_store(&store, "rust-rag:test", "work")?);
         assert!(key.check().is_err());
         key.set("first")?;
         key.check()?;

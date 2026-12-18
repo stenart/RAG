@@ -10,9 +10,19 @@ See the [project roadmap](roadmap.md) for planned work, linked issues, and compl
 
 **Version 0.6.0** adds [project trust](#project-trust), [diagnostics](#diagnostics), an [optional model cache](#persistent-model-cache), and [adaptive retrieval and deduplication](#adaptive-retrieval-and-deduplication). When upgrading, replace both the CLI and the OpenCode plugin. Review and approve any automatically discovered project config with `rust-rag trust grant`.
 
+### Windows releases
+
+Download `rust-rag-windows-x86_64.zip` from [Releases](https://github.com/stenart/RAG/releases) and extract the entire archive. It contains `rust-rag.exe`, `rag.example.toml`, this README and three ready-to-use packages under `plugins/`. In PowerShell, check the installed packages from the extracted directory.
+
+```powershell
+.\rust-rag.exe --config .\rag.example.toml plugins list
+```
+
+By default the CLI looks for `plugins` beside the primary TOML file. If your project configuration lives elsewhere, copy the `plugins` directory there or set `[paths]` → `plugins` to the extracted directory's absolute plugin path. Review and approve each enabled instance. See [source plugins](docs/plugins.md) for examples.
+
 ### Build from source
 
-Build with stable Rust 1.91 or later, Cargo, and a C/C++ toolchain. On Linux the build includes the D-Bus client library. A running Secret Service is only needed to use OS-stored keys. SQLite and the document readers build with the crate. Run the following in the source directory.
+Build with stable Rust 1.97 or later, Cargo, and a C/C++ toolchain. On Linux the build includes the D-Bus client library. A running Secret Service is only needed to use OS-stored keys. SQLite and the document readers build with the crate. Run the following in the source directory.
 
 ```sh
 cargo install --path . --locked
@@ -22,6 +32,10 @@ rust-rag --config examples/demo.toml search "Berne"
 ```
 
 The offline demo needs no credentials. To run it in isolation from your user settings, set `RUST_RAG_MERGE_CONFIG=0` for the demo commands. It uses a small tokenizer JSON and indexes a PDF, DOCX, XLSX, Markdown file and Python source file. The first query finds the rollback procedure on page 3 of `handbook.pdf`. The second finds cell B7 on sheet Q2 of `plans.xlsx`. If Cargo's bin directory is off PATH, use `cargo run --locked --` in place of `rust-rag`.
+
+### Optimized builds
+
+Use the [release build instructions](docs/releases.md) to build the native CLI with profile-guided optimization (PGO) and fat link-time optimization (LTO). Both the CLI and the separately built WASM plugins use the `optimized` profile.
 
 ## Index a project
 
@@ -259,7 +273,9 @@ CLI paths override environment paths, which override the TOML. CLI and environme
 
 Set `paths.tokenizer` to a complete Hugging Face Tokenizers `tokenizer.json`, including the model and vocabulary. Use the tokenizer associated with your embedding model. A vocabulary-only JSON, `tokenizer_config.json` or a tiktoken ranks file has a different format. The [demo tokenizer](examples/tokenizer.json) splits on whitespace for testing.
 
-Windows use tokenizer offsets into the original text. The loader disables padding, truncation and inserted special tokens. Chunk size targets the configured token count. Unicode boundaries, indentation and very sparse tokenizers can affect exact counts. Without a tokenizer, units are Unicode characters. Defaults are 1,200 units with 150 units of overlap. Set overlap below size. Keep enough room for the remote model's own special tokens.
+Tokenizers 1.0 measures chunks and their overlap directly on UTF-8 slices of the original text. Indexing disables padding, truncation and inserted special tokens. Chunk size targets the configured token count. Unicode boundaries, indentation and very sparse tokenizers can affect exact counts. Without a tokenizer, units are Unicode characters. Defaults are 1,200 units with 150 units of overlap. Set overlap below size. Keep enough room for the remote model's own special tokens.
+
+**Upgrading a tokenizer-based index** requires one `rust-rag index` refresh because token boundaries can change. Character-based indexes keep their existing chunking rules.
 
 ## Source plugins
 

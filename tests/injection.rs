@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use tempfile::tempdir;
-use tokenizers::Tokenizer;
+use tokenizers::EncodeOptions;
 
 #[derive(Debug, Deserialize)]
 struct Context {
@@ -146,7 +146,7 @@ fn character_and_token_budgets_include_metadata_and_closing_delimiter() -> Resul
     fs::create_dir(root.join("docs"))?;
     // Separate words and punctuation so simply counting whitespace cannot pass.
     let json = include_str!("../examples/tokenizer.json").replace("WhitespaceSplit", "Whitespace");
-    let tokenizer = Tokenizer::from_bytes(json.as_bytes()).unwrap();
+    let tokenizer = tokenizers::from_str(&json).unwrap();
     fs::write(root.join("tokenizer.json"), json)?;
     fs::write(
         root.join("docs/notes.md"),
@@ -170,6 +170,10 @@ fn character_and_token_budgets_include_metadata_and_closing_delimiter() -> Resul
     assert_eq!(limited.chunks, 1);
     assert!(limited.context.contains("星"));
     assert!(limited.context.trim_end().ends_with(closing));
-    assert!(tokenizer.encode(limited.context, false).unwrap().len() <= 200);
+    let tokens = tokenizer
+        .encode(limited.context, &EncodeOptions::no_specials())
+        .wait()
+        .unwrap();
+    assert!(tokens[0].len() <= 200);
     Ok(())
 }

@@ -488,7 +488,7 @@ fn package(
     }
     let bytes = scan::read_limited(&component, 8 * 1024 * 1024)
         .with_context(|| format!("cannot read plugin component {}", component.display()))?;
-    let digest = format!("{:x}", Sha256::digest(&bytes));
+    let digest = hex::encode(Sha256::digest(&bytes));
     ensure!(
         digest.eq_ignore_ascii_case(&manifest.component_sha256),
         "plugin {id} does not match {checksum}"

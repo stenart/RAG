@@ -105,7 +105,7 @@ fn tokenizer(path: &Path) -> Result<Vec<u8>> {
     ensure!(path.is_file(), "not a regular tokenizer file");
     let bytes = fs::read(path)?;
     chunk::load_tokenizer(&bytes)?
-        .encode(TEXT, true)
+        .count(TEXT, true)
         .map_err(|_| anyhow::anyhow!("tokenizer failed on sample text"))?;
     Ok(bytes)
 }

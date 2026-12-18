@@ -225,6 +225,7 @@ impl Source {
             .cranelift_opt_level(wasmtime::OptLevel::None);
         let engine = Engine::new(&options)?;
         let component = Component::new(&engine, &approved.bytes)
+            .map_err(anyhow::Error::from)
             .context("invalid source WebAssembly component")?;
         let mut linker = Linker::new(&engine);
         Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s)?;
@@ -265,6 +266,7 @@ impl Source {
         store.limiter(|s| &mut s.limits);
         store.set_fuel(FUEL)?;
         let plugin = Plugin::instantiate(&mut store, &component, &linker)
+            .map_err(anyhow::Error::from)
             .context("Expected rust-rag:source/source@1.0.0. Rebuild legacy plugins against the current WIT interface")?;
         if let Some(error) = store.data_mut().failure.take() {
             return Err(error);

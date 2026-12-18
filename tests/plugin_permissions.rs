@@ -328,7 +328,7 @@ message='The project codename is Juniper.'
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("component_sha256"));
     // A replacement with a valid new checksum still needs a fresh grant.
     let mut updated = toml.parse::<toml::Table>()?;
-    let replacement = format!("{:x}", Sha256::digest(b"tampered"));
+    let replacement = hex::encode(Sha256::digest(b"tampered"));
     updated["component_sha256"] = replacement.into();
     fs::write(&manifest, toml::to_string(&updated)?)?;
     assert_eq!(p.ok(&inspect, None)?["approved"], false);

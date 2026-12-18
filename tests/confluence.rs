@@ -113,14 +113,14 @@ base_url = "{base}"
 spaces = ["ENG"]
 api_key_env = "TEST_CONFLUENCE_PAT"
 component = {}
-component_sha256 = "{:x}"
+component_sha256 = "{}"
 page_size = 1
 max_pages = 2
 [confluence.retry]
 max_retries = 0
 "#,
                 toml::Value::String(component.display().to_string()),
-                Sha256::digest(fs::read(&component)?)
+                hex::encode(Sha256::digest(fs::read(&component)?))
             ),
         )?;
         let wiki = Self {

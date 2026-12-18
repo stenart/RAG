@@ -1,15 +1,17 @@
 //! Shared request accounting. A model has one context window, not per-direction quotas.
 use std::{fs, path::Path};
 
-use anyhow::{Context, Result, anyhow, bail};
+use crate::{
+    Config,
+    chunk::{LocalTokenizer, load_tokenizer},
+    tokenize::RemoteTokenizer,
+};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use tokenizers::Tokenizer;
-
-use crate::{Config, chunk::load_tokenizer, tokenize::RemoteTokenizer};
 
 enum Counter {
     Bytes,
-    Local(Box<Tokenizer>),
+    Local(Box<LocalTokenizer>),
     Remote(RemoteTokenizer),
 }
 
@@ -61,10 +63,9 @@ impl Window {
     pub fn count(&self, text: &str) -> Result<usize> {
         match &self.counter {
             Counter::Remote(t) => t.count(text),
-            Counter::Local(t) => Ok(t
-                .encode(text, false)
-                .map_err(|e| anyhow!("cannot measure context tokens: {e}"))?
-                .len()),
+            Counter::Local(t) => t
+                .count(text, false)
+                .context("cannot measure context tokens"),
             Counter::Bytes => Ok(text.len()),
         }
     }
@@ -73,9 +74,8 @@ impl Window {
         match &self.counter {
             Counter::Remote(t) => t.count(text),
             Counter::Local(t) => Ok(t
-                .encode(text, true)
-                .map_err(|e| anyhow!("cannot measure embedding tokens: {e}"))?
-                .len()
+                .count(text, true)
+                .context("cannot measure embedding tokens")?
                 .max(1)),
             Counter::Bytes => Ok(text.len() + 2),
         }
