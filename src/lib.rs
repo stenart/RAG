@@ -78,7 +78,7 @@ impl Rag {
         Self::new(Config::discover(None)?)
     }
 
-    /// Open an explicitly trusted file. Use `discover` for automatic project selection.
+    /// Open a single trusted file in isolation. Use `discover` to layer user and project settings.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Self::new(Config::load(path)?)
     }

@@ -99,6 +99,7 @@ tokenizer_source = "remote"
                 routes
             });
             let out = Command::new(env!("CARGO_BIN_EXE_rust-rag"))
+                .env("RUST_RAG_MERGE_CONFIG", "0")
                 .env_remove("RUST_RAG_DB")
                 .env_remove("RUST_RAG_TOKENIZER")
                 .env("TEST_EMBED_KEY", key)

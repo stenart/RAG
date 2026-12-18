@@ -38,6 +38,7 @@ top_k = 1
 fn cli(project: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_rust-rag"));
     command
+        .env("RUST_RAG_MERGE_CONFIG", "0")
         .env_remove("RUST_RAG_DB")
         .env_remove("RUST_RAG_TOKENIZER")
         .env_remove("RUST_RAG_CONFIG")

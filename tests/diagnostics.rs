@@ -12,6 +12,7 @@ use tiny_http::{Response, Server};
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rust-rag"))
         .current_dir(dir)
+        .env("RUST_RAG_MERGE_CONFIG", "0")
         .env_remove("RUST_RAG_DB")
         .env_remove("RUST_RAG_CONFIG")
         .env_remove("RUST_RAG_TOKENIZER")
@@ -254,7 +255,7 @@ model="do-not-print-chat"
 }
 
 #[test]
-fn online_over_budget_fails_without_sending_the_embedding() {
+fn tokenizer_limits_and_validation_errors_block_the_online_embedding_probe() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     let server = Server::http("127.0.0.1:0").unwrap();
@@ -276,20 +277,33 @@ tokenizer_source="remote"
         ),
     )
     .unwrap();
-    let output = thread::scope(|scope| {
-        let child = scope.spawn(|| run(root, &["doctor", "--online", "--json"]));
-        let req = server
-            .recv_timeout(std::time::Duration::from_secs(8))
-            .unwrap()
-            .unwrap();
-        assert_eq!(req.url(), "/v1/tokenize");
-        req.respond(Response::from_string(r#"{"count":3,"max_model_len":2}"#))
-            .unwrap();
-        child.join().unwrap()
-    });
-    let data = report(output, false);
-    assert_eq!(status(&data, "embeddings.probe"), "error");
-    assert!(server.try_recv().unwrap().is_none());
+    for (code, body) in [
+        (200, r#"{"count":3,"max_model_len":2}"#),
+        (422, r#"{"detail":"do-not-print-error-body"}"#),
+    ] {
+        let output = thread::scope(|scope| {
+            let child = scope.spawn(|| run(root, &["doctor", "--online", "--json"]));
+            let req = server
+                .recv_timeout(std::time::Duration::from_secs(8))
+                .unwrap()
+                .unwrap();
+            assert_eq!(req.url(), "/v1/tokenize");
+            req.respond(Response::from_string(body).with_status_code(code))
+                .unwrap();
+            child.join().unwrap()
+        });
+        let data = report(output, false);
+        assert_eq!(status(&data, "embeddings.probe"), "error");
+        if code == 422 {
+            let report = data.to_string();
+            assert!(
+                report.contains("HTTP 422")
+                    && report.contains("vLLM")
+                    && report.contains("tokenize_field")
+            );
+        }
+        assert!(server.try_recv().unwrap().is_none());
+    }
 }
 
 #[test]

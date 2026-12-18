@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
-    /// Use this TOML file instead of discovering project or per-user rag.toml.
+    /// Replace the project layer. Set RUST_RAG_MERGE_CONFIG=0 to skip per-user defaults.
     #[arg(short, long, global = true, env = "RUST_RAG_CONFIG")]
     config: Option<PathBuf>,
     /// Require a matching project grant even for an explicitly pinned configuration.
@@ -47,7 +47,7 @@ enum Operation {
         #[arg(long, conflicts_with = "config")]
         user: bool,
     },
-    /// Print the selected configuration path without loading any models or secrets.
+    /// Print the primary configuration path, or inspect all active files with --json.
     ConfigPath,
     /// Validate TOML settings without using the configured paths or providers.
     #[command(subcommand)]
@@ -231,11 +231,10 @@ fn load(cli: &Cli) -> Result<Config> {
     )?;
     selected.requires_trust |= cli.require_trust;
     // Syntax and setting validation never follows a path from the TOML.
-    let mut cfg = if matches!(cli.command, Operation::Config(ConfigCommand::Validate)) {
-        Config::load(&selected.path)?
-    } else {
-        selected.load()?
-    };
+    if matches!(cli.command, Operation::Config(ConfigCommand::Validate)) {
+        selected.requires_trust = false;
+    }
+    let mut cfg = selected.load()?;
     let cwd = std::env::current_dir()?;
     if !cli.roots.is_empty() {
         cfg.paths.roots = cli.roots.iter().map(|p| cwd.join(p)).collect();
@@ -258,12 +257,12 @@ fn main() -> Result<ExitCode> {
             Err(error) if error.is::<trust::Untrusted>() => diagnostics::failure(
                 online,
                 "trust",
-                "Untrusted or changed rag.toml. Review it and run rust-rag trust grant.",
+                "Review all files from rust-rag --json config-path, then run rust-rag trust grant.",
             ),
             Err(_) => diagnostics::failure(
                 online,
                 "config",
-                "Cannot load configuration. Check rust-rag config-path and rust-rag config validate.",
+                "Cannot load configuration. Check rust-rag --json config-path and rust-rag config validate.",
             ),
         };
         if cli.json {
@@ -283,6 +282,12 @@ fn main() -> Result<ExitCode> {
 
 fn run(cli: Cli) -> Result<()> {
     if let Operation::Init { user } = cli.command {
+        // Avoid shadowing real user settings with the sample model IDs,
+        // endpoints and limits when initializing a new project.
+        let inherit = !user
+            && cli.config.is_none()
+            && discovery::merge_enabled()?
+            && discovery::select(None)?.is_some_and(|s| !s.requires_trust);
         let path = if user {
             discovery::user_path()?
         } else {
@@ -293,11 +298,24 @@ fn run(cli: Cli) -> Result<()> {
         }
         let mut file = fs::File::create_new(&path)
             .with_context(|| format!("cannot create {}", path.display()))?;
-        file.write_all(EXAMPLE.as_bytes())?;
+        let template = if inherit {
+            r#"# Inherit user settings, including any remote models. Review all files from
+# 'rust-rag --json config-path' before running 'rust-rag trust grant'.
+[paths]
+roots = ["."]
+database = ".rust-rag/index.sqlite3"
+"#
+        } else {
+            EXAMPLE
+        };
+        file.write_all(template.as_bytes())?;
         if cli.json {
             print_json(&serde_json::json!({"config":path}))?;
         } else {
             println!("Created {}. Review paths and providers.", path.display());
+            if inherit {
+                println!("This project inherits user settings. Check rust-rag --json config-path.");
+            }
             if !user {
                 println!("Before automatic project discovery, run rust-rag trust grant.");
             }
@@ -311,10 +329,15 @@ fn run(cli: Cli) -> Result<()> {
         let requires_trust = selected
             .as_ref()
             .is_some_and(|s| s.requires_trust || cli.require_trust);
+        let configs = selected
+            .as_ref()
+            .map(discovery::Selection::paths)
+            .transpose()?
+            .unwrap_or_default();
         let path = selected.map(|s| s.path);
         if cli.json {
             return print_json(
-                &serde_json::json!({"config":path, "requires_trust":requires_trust}),
+                &serde_json::json!({"config":path, "configs":configs, "requires_trust":requires_trust}),
             );
         }
         if let Some(path) = path {

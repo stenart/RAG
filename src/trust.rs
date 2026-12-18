@@ -22,7 +22,7 @@ pub struct Untrusted;
 
 impl std::fmt::Display for Untrusted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Untrusted or changed project rag.toml. Review the file, then run rust-rag trust grant in the project directory.")
+        f.write_str("Untrusted project rag.toml or changed configuration layers. Review the files listed by rust-rag --json config-path, then run rust-rag trust grant in the project directory.")
     }
 }
 
@@ -81,14 +81,8 @@ fn grant_digest(selected: &Path) -> Result<Option<[u8; 32]>> {
 }
 
 impl Source {
-    pub(crate) fn read(path: &Path, requires_trust: bool) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let selected = selected_path(path)?;
-        // Do not load even the TOML contents of an unreviewed checkout.
-        let expected = if requires_trust {
-            Some(grant_digest(&selected)?.context(Untrusted)?)
-        } else {
-            None
-        };
         let file = selected.canonicalize().with_context(|| {
             format!(
                 "cannot open {} (create a config with rust-rag init)",
@@ -97,15 +91,11 @@ impl Source {
         })?;
         ensure!(file.is_file(), "configuration must be a regular file");
         let raw = fs::read_to_string(&file).context("cannot read configuration as UTF-8")?;
-        let source = Self {
+        Ok(Self {
             selected,
             file,
             raw,
-        };
-        if let Some(expected) = expected {
-            ensure!(source.digest().as_bytes() == &expected, Untrusted);
-        }
-        Ok(source)
+        })
     }
 
     fn digest(&self) -> blake3::Hash {
@@ -118,25 +108,56 @@ impl Source {
     }
 }
 
-/// Opaque revision of the approved file. Unreviewed configurations never
-/// expose a digest. Consumers must still enforce the grant on each operation.
+/// Verify and parse the same snapshot. A previously approved project cannot
+/// inherit new endpoints, roots or credentials without a fresh review.
+pub(crate) fn read_layers(
+    path: &Path,
+    requires_trust: bool,
+) -> Result<(Vec<Source>, blake3::Hash)> {
+    let selected = selected_path(path)?;
+    let expected = if requires_trust {
+        Some(grant_digest(&selected)?.context(Untrusted)?)
+    } else {
+        None
+    };
+    let sources = discovery::layers(&selected)?
+        .iter()
+        .map(|path| Source::read(path))
+        .collect::<Result<Vec<_>>>()?;
+    let digest = if let [only] = sources.as_slice() {
+        // Preserve existing grants when there are no additional layers.
+        only.digest()
+    } else {
+        let mut hash = blake3::Hasher::new_derive_key("rust-rag layered project grant v1");
+        for source in &sources {
+            hash.update(source.digest().as_bytes());
+        }
+        hash.finalize()
+    };
+    if let Some(expected) = expected {
+        ensure!(digest.as_bytes() == &expected, Untrusted);
+    }
+    Ok((sources, digest))
+}
+
+/// Opaque revision of the approved configuration, including user defaults.
 pub fn revision(path: &Path) -> Result<Option<String>> {
-    match Source::read(path, true) {
-        Ok(source) => Ok(Some(source.digest().to_hex().to_string())),
+    match read_layers(path, true) {
+        Ok((_, digest)) => Ok(Some(digest.to_hex().to_string())),
         Err(e) if e.is::<Untrusted>() => Ok(None),
         Err(e) => Err(e),
     }
 }
 
-/// Store a grant for a reviewed configuration. No config contents are persisted.
+/// Store a grant for the reviewed layers. No config contents are persisted.
 pub fn grant(path: &Path) -> Result<String> {
-    let source = Source::read(path, false)?;
-    Config::parse(source.file.clone(), &source.raw)?;
+    let (sources, digest) = read_layers(path, false)?;
+    Config::parse(&sources)?;
+    let primary = sources.last().context("missing configuration")?;
     let path =
-        record(&source.selected, true)?.context("trust records must be outside the project")?;
+        record(&primary.selected, true)?.context("trust records must be outside the project")?;
     let mut tmp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing trust directory")?)?;
-    let digest = source.digest();
     tmp.write_all(digest.as_bytes())?;
     tmp.persist(path)
         .context("cannot save project trust record")?;

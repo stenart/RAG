@@ -12,11 +12,15 @@ fn cli(cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env_remove("RUST_RAG_CONFIG")
+        .env_remove("RUST_RAG_MERGE_CONFIG")
         .env_remove("RUST_RAG_DB")
         .env_remove("RUST_RAG_TOKENIZER")
         .env("HOME", cwd.join("home"))
         .env("XDG_CONFIG_HOME", cwd.join("xdg"))
         .arg("--json");
+    // Known Folders are real user locations, even with a temporary HOME.
+    #[cfg(windows)]
+    command.env("RUST_RAG_MERGE_CONFIG", "0");
     command
 }
 
@@ -96,7 +100,7 @@ fn absent_then_user_then_project_config() -> Result<()> {
     let user = user_dir(&cwd).join("rag.toml");
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": null, "requires_trust": false})
+        json!({"config": null, "configs":[], "requires_trust": false})
     );
     assert!(!user.exists());
     assert!(!cli(&cwd).arg("status").output()?.status.success());
@@ -104,7 +108,7 @@ fn absent_then_user_then_project_config() -> Result<()> {
     run(cli(&cwd).args(["init", "--user"]))?;
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": user, "requires_trust": false})
+        json!({"config": user, "configs":[user], "requires_trust": false})
     );
     let original = fs::read(&user)?;
     assert!(
@@ -118,7 +122,14 @@ fn absent_then_user_then_project_config() -> Result<()> {
     run(cli(&cwd).arg("init"))?;
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": cwd.join("rag.toml"), "requires_trust": true})
+        json!({"config": cwd.join("rag.toml"), "configs":[user, cwd.join("rag.toml")], "requires_trust": true})
+    );
+    let project: toml::Table = toml::from_str(&fs::read_to_string(cwd.join("rag.toml"))?)?;
+    assert_eq!(project.len(), 1);
+    assert_eq!(project["paths"]["roots"][0].as_str(), Some("."));
+    assert_eq!(
+        project["paths"]["database"].as_str(),
+        Some(".rust-rag/index.sqlite3")
     );
     assert_eq!(fs::read(&user)?, original);
     Ok(())
@@ -155,7 +166,7 @@ fn user_config_anchors_relative_paths_and_invalid_local_config_blocks_fallback()
     fs::write(&local, "[invalid")?;
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": local, "requires_trust": true})
+        json!({"config": local, "configs":[dir.join("rag.toml"), local], "requires_trust": true})
     );
     fails(cli(&cwd).arg("status"), "rag.toml")?;
     fs::remove_file(&local)?;
@@ -174,11 +185,11 @@ fn linux_uses_home_when_xdg_is_unset() -> Result<()> {
     fs::write(&file, "")?;
     assert_eq!(
         run(cli(&cwd).env_remove("XDG_CONFIG_HOME").arg("config-path"))?,
-        json!({"config": file, "requires_trust": false})
+        json!({"config": file, "configs":[file], "requires_trust": false})
     );
     assert_eq!(
         run(cli(&cwd).arg("config-path"))?,
-        json!({"config": null, "requires_trust": false})
+        json!({"config": null, "configs":[], "requires_trust": false})
     );
     Ok(())
 }

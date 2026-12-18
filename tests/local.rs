@@ -159,6 +159,7 @@ fn tokenizer_content_and_settings_invalidate_stale_chunks() -> Result<()> {
 fn cli(cwd: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_rust-rag"));
     cmd.current_dir(cwd)
+        .env("RUST_RAG_MERGE_CONFIG", "0")
         .env_remove("RUST_RAG_DB")
         .env_remove("RUST_RAG_TOKENIZER")
         .env("RUST_RAG_CONFIG", "nested/project settings.toml")

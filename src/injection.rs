@@ -41,8 +41,9 @@ struct Record {
 fn citation(cfg: &Config, hit: &Hit, number: usize) -> String {
     let path = Path::new(&hit.path);
     let name = cfg
-        .source
-        .parent()
+        .sources
+        .last()
+        .and_then(|primary| primary.parent())
         .and_then(|base| path.strip_prefix(base).ok())
         .and_then(Path::to_str)
         .or_else(|| path.file_name()?.to_str())

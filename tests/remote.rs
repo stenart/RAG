@@ -99,6 +99,7 @@ api_key_env = "TEST_CHAT_KEY"
         thread::scope(|scope| {
             let mock = scope.spawn(|| self.serve());
             let mut child = Command::new(env!("CARGO_BIN_EXE_rust-rag"))
+                .env("RUST_RAG_MERGE_CONFIG", "0")
                 .env_remove("RUST_RAG_DB")
                 .env_remove("RUST_RAG_TOKENIZER")
                 .env("TEST_EMBED_KEY", "embed-secret")

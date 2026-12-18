@@ -2,19 +2,50 @@
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    io::Read,
     rc::Rc,
     sync::Arc,
 };
 
 use anyhow::{Context, Result, ensure};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 
 use crate::{cache::Cache, config::Model, http::Endpoint};
 
+// The doctor report can safely display this error. Keep it limited to
+// HTTP status codes, known config sections and allowlisted field names.
+#[derive(Debug)]
+pub(crate) struct SchemaError {
+    status: u16,
+    section: String,
+    field: String,
+    expected: Option<&'static str>,
+}
+
+impl std::fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Tokenizer returned HTTP {} for field {}. Check [{}] tokenize_endpoint and ",
+            self.status, self.field, self.section
+        )?;
+        if let Some(name) = self.expected {
+            write!(f, "tokenize_field = \"{name}\".")
+        } else {
+            f.write_str("tokenize_field. Native vLLM usually expects tokenize_endpoint = \"/tokenize\" and tokenize_field = \"prompt\". Preserve any server path prefix.")
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {}
+
 pub(crate) struct RemoteTokenizer {
     endpoint: Arc<Endpoint>,
     path: String,
-    field: String,
+    // Explicit overrides are fixed. Otherwise pin the first validated schema
+    // for the lifetime of this model client.
+    field: RefCell<Option<String>>,
     max_model_len: Cell<usize>,
     cache: Option<Rc<Cache>>,
     // One instance per model and operation. Never retain the text itself.
@@ -34,6 +65,53 @@ fn default_path(base: &str) -> String {
         _ => base,
     };
     format!("{prefix}/v1/tokenize")
+}
+
+fn default_field(path: &str) -> &'static str {
+    if path == "/tokenize" {
+        "prompt"
+    } else {
+        "text"
+    }
+}
+
+// FastAPI validation responses may echo documents and credentials. Only
+// recognize a single supported missing field and discard all other content.
+fn missing_field(response: impl Read, sent: &str) -> Option<&'static str> {
+    const LIMIT: u64 = 64 * 1024;
+    let mut bytes = vec![];
+    response.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let reply: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut missing = None;
+    for error in reply["detail"].as_array()? {
+        let loc = error["loc"].as_array()?;
+        if loc.first()? != "body" {
+            return None;
+        }
+        let field = match loc.as_slice() {
+            [_, name] => name.as_str()?,
+            // vLLM accepts either a completion prompt or a chat message list.
+            // Only raw text is appropriate for embeddings and reranking.
+            [_, schema, name] if schema == "TokenizeCompletionRequest" => name.as_str()?,
+            [_, schema, ..] if schema == "TokenizeChatRequest" => continue,
+            _ => return None,
+        };
+        match error["type"].as_str()? {
+            "extra_forbidden" | "value_error.extra" if field == sent => continue,
+            "missing" | "value_error.missing" if missing.is_none() && field != sent => {
+                missing = Some(
+                    ["prompt", "input", "content", "text"]
+                        .into_iter()
+                        .find(|&name| name == field)?,
+                );
+            }
+            _ => return None,
+        }
+    }
+    missing
 }
 
 fn integer(value: &Value) -> Result<usize> {
@@ -91,10 +169,7 @@ impl RemoteTokenizer {
                 .tokenize_endpoint
                 .clone()
                 .unwrap_or_else(|| default_path(endpoint.base_path())),
-            field: cfg
-                .tokenize_field
-                .clone()
-                .unwrap_or_else(|| "text".to_owned()),
+            field: RefCell::new(cfg.tokenize_field.clone()),
             endpoint,
             cache,
             max_model_len: Cell::new(usize::MAX),
@@ -130,17 +205,44 @@ impl RemoteTokenizer {
     }
 
     fn fetch(&self, text: &str) -> Result<(usize, Option<usize>)> {
-        let body = json!({"model": self.endpoint.model, (self.field.as_str()): text});
-        let reply: Value = self
-            .endpoint
-            .send(&self.path, &body)
-            .with_context(|| format!("tokenization failed for model {}", self.endpoint.model))?;
-        parse_reply(&reply, text).with_context(|| {
-            format!(
-                "invalid tokenize response for model {}",
-                self.endpoint.model
-            )
-        })
+        let mut selected = self.field.borrow_mut();
+        let mut field = selected
+            .as_deref()
+            .unwrap_or_else(|| default_field(&self.path));
+        let send = |name: &str| {
+            let body = json!({"model": self.endpoint.model, (name): text});
+            self.endpoint.post(&self.path, &body)
+        };
+        let mut response = send(field)?;
+        let schema_error = |status: StatusCode, field: &str, expected| SchemaError {
+            status: status.as_u16(),
+            section: self.endpoint.section.clone(),
+            field: field.to_owned(),
+            expected,
+        };
+        if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            let status = response.status();
+            let expected = missing_field(response, field);
+            let Some(name) = expected.filter(|_| selected.is_none()) else {
+                return Err(schema_error(status, field, expected).into());
+            };
+            // Retry the same text on the same origin and route exactly once.
+            field = name;
+            response = send(field)?;
+        }
+        let status = response.status();
+        if matches!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY | StatusCode::NOT_FOUND
+        ) {
+            return Err(schema_error(status, field, None).into());
+        }
+        let reply: Value = self.endpoint.decode(&self.path, response)?;
+        let counts = parse_reply(&reply, text).context("invalid tokenize response")?;
+        if selected.is_none() {
+            *selected = Some(field.to_owned());
+        }
+        Ok(counts)
     }
 
     // Indexing may stream arbitrarily many chunks. Clear between batches only,

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { once } from "node:events"
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
@@ -154,7 +154,10 @@ tokenizer = "tokenizer.json"
     OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_MODELS_FETCH: "true",
     RUST_RAG_INJECT_TIMEOUT_MS: "30000",
   })
-  if (process.platform !== "linux") env.RUST_RAG_CONFIG = configPath
+  if (process.platform !== "linux") {
+    env.RUST_RAG_CONFIG = configPath
+    env.RUST_RAG_MERGE_CONFIG = "0"
+  }
   async function runHost(prompt: string, tools: string[], automatic = true, trusted = true) {
     commands = tools
     requests.length = trace.length = tokenized.length = 0
@@ -203,9 +206,15 @@ tokenizer = "tokenizer.json"
   // The unreviewed local file must suppress the working user configuration.
   // A grant must then enable the project on the real provider transport.
   const projectPath = join(cwd, "rag.toml")
+  // Only the user file defines the models and the relative tokenizer path.
+  // OpenCode pins this project file with --config and --require-trust.
+  const projectConfig = process.platform === "linux" ? `[paths]
+roots = ["guide.md", "deployments.md"]
+database = "project.sqlite3"
+[injection]
+` : config
   if (process.platform === "linux") {
-    await writeFile(projectPath, config)
-    await copyFile(join(configDir, "tokenizer.json"), join(cwd, "tokenizer.json"))
+    await writeFile(projectPath, projectConfig)
     await runHost("What is the project mascot?", [], false, false)
     assert.ok(!requests[0].user.includes(evidence) && !requests[0].user.includes("<rust-rag>"))
     await promisify(execFile)("rust-rag", ["trust", "grant"], { cwd, env })
@@ -227,7 +236,7 @@ tokenizer = "tokenizer.json"
   }
 
   // Disabling automatic injection leaves the explicit tools available.
-  await writeFile(projectPath, config + "enabled = false\n")
+  await writeFile(projectPath, projectConfig + "enabled = false\n")
   if (process.platform === "linux") {
     await promisify(execFile)("rust-rag", ["trust", "grant"], { cwd, env })
   }
@@ -238,7 +247,10 @@ tokenizer = "tokenizer.json"
   for (const { user } of requests) {
     assert.ok(!user.includes("<rust-rag>") && !user.includes(evidence) && !user.includes(region))
   }
+  if (process.platform === "linux") {
+    assert.equal(JSON.parse(calls[1].state.output).database, await realpath(join(cwd, "project.sqlite3")))
+  }
   assert.ok(calls[2].state.output.includes(evidence))
-  assert.ok(grounded, "retrieved guide did not reach the chat endpoint")
+  assert.ok(grounded, "rag_ask did not send the retrieved guide to the user-configured reader model")
   assert.match(calls[3].state.output, /Snow leopard/)
 })

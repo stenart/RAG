@@ -11,3 +11,7 @@ overlap = 4
 [retrieval]
 mode = "lexical"
 top_k = 3
+
+# Keep the offline demo local even when a user config enables a remote reranker.
+[reranker]
+enabled = false

@@ -7,7 +7,7 @@ The index persists across sessions. The plugin does not write conversations to t
 ## Install or upgrade
 
 1. [Install the Rust CLI](../README.md) and check `rust-rag --version`. Use the **0.6.0 CLI and plugin** together for automatic discovery and project trust checks. Previous indexes work with unchanged indexing settings.
-2. Use `rust-rag config-path` to check the selected file. If needed, use `rust-rag init` for a project or `rust-rag init --user` for a shared configuration. Review the roots, exclusions, retrieval mode, providers and credential names. For an automatically selected project file run `rust-rag trust grant`. Check `rust-rag doctor`. Preview with `rust-rag index --dry-run`, then run `rust-rag index`.
+2. Use `rust-rag --json config-path` to check the active files. If needed, use `rust-rag init` for a project or `rust-rag init --user` for a shared configuration. Review the roots, exclusions, retrieval mode, providers and credential names. For an automatically selected project file run `rust-rag trust grant`. Check `rust-rag doctor`. Preview with `rust-rag index --dry-run`, then run `rust-rag index`.
 3. Install or replace the plugin in that project. OpenCode discovers the file and installs its plugin SDK at startup.
 
    ```sh
@@ -19,9 +19,11 @@ The index persists across sessions. The plugin does not write conversations to t
 
 ## Configuration and credentials
 
-OpenCode first checks `RUST_RAG_CONFIG`, then the project's `rag.toml`. Otherwise it asks the Rust CLI for the [platform user configuration](../README.md#configuration-discovery). It uses the project worktree root as its working directory, or the project directory outside Git. On Windows, the default executable lookup uses absolute PATH entries to avoid running a same-named executable from the checkout. The plugin selects the file at startup for automatic retrieval, prompt fitting and manual tools. Restart OpenCode when changing paths or adding a new configuration. Edits to the selected file apply on subsequent calls. A missing explicit override never selects a different file.
+Rust RAG merges [platform user settings](../README.md#configuration-discovery) with the project’s `rag.toml`. A project can supply just `[paths]` and inherit embedding, reranking and chat models. Remove placeholder keys in older project files to inherit those values. Set `RUST_RAG_CONFIG` to replace the project file. Set `RUST_RAG_MERGE_CONFIG=0` to load only the highest-priority file. Run `rust-rag --json config-path` from the worktree root to see all files in load order.
 
-For a [project configuration](../README.md#project-trust), the plugin checks the grant on use and passes `--require-trust` to the CLI. After an edit, review the file and run `rust-rag trust grant` again. Use `rust-rag trust status` to check or `rust-rag trust revoke` to withdraw approval. A missing grant disables automatic retrieval, Rust prompt fitting and manual RAG operations for that project. Ordinary OpenCode conversations can continue. The plugin cannot grant approval through a RAG tool.
+The plugin pins the primary file at startup for automatic retrieval, prompt fitting and manual tools. It runs the CLI in the Git worktree root or the project directory outside Git. Restart OpenCode after changing paths or environment variables. An invalid explicit override blocks fallback. On Windows, default executable lookup uses absolute PATH entries to avoid running a same-named executable from the checkout.
+
+For a [project configuration](../README.md#project-trust), the plugin checks the grant on use and passes `--require-trust` to the CLI. After changing any active file, including inherited defaults, review all layers and run `rust-rag trust grant` again. Use `rust-rag trust status` to check or `rust-rag trust revoke` to withdraw approval. A missing grant disables automatic retrieval, Rust prompt fitting and manual RAG operations for that project. Ordinary OpenCode conversations can continue. The plugin cannot grant approval through a RAG tool.
 
 A shared user configuration can add references to conversations in any project where this plugin is active. Check its document roots and providers. Set `RUST_RAG_CONFIG` to a trusted absolute path if you want to bypass project-level configuration.
 
@@ -56,7 +58,7 @@ If the full prompt exceeds the window, Rust measures the prompt without the matc
 
 ## Retrieval tokenizers
 
-Set `tokenizer_source = "remote"` in `[embeddings]`, `[reranker]` or both to call each model's `/v1/tokenize` endpoint before sending it retrieval requests. Set `tokenizer_source = "local"` to require a local tokenizer JSON. See [model settings and supported replies](../README.md#tokenization-for-embeddings-and-reranking).
+Set `tokenizer_source = "remote"` in `[embeddings]`, `[reranker]` or both to call each model's `/v1/tokenize` endpoint before sending it retrieval requests. For native vLLM set `tokenize_endpoint = "/tokenize"` and `tokenize_field = "prompt"` in those sections. Keep `/v1/tokenize` when a gateway exposes that path. Set `tokenizer_source = "local"` to require a local tokenizer JSON. See [model settings and supported replies](../README.md#tokenization-for-embeddings-and-reranking).
 
 The final OpenCode prompt check stays local. Remote counting can add several requests per lookup, especially for reranking. To reuse counts and query embeddings across sessions, enable the [optional persistent cache](../README.md#persistent-model-cache). The cache stores unencrypted vectors and counts, without raw questions or passages. If automatic lookup exceeds the default five seconds, tune `RUST_RAG_INJECT_TIMEOUT_MS` or reduce `reranker.candidates`. A failed lookup omits automatic references.
 
@@ -132,6 +134,7 @@ Set these variables before starting OpenCode.
 | `RUST_RAG_INJECT_TIMEOUT_MS` | `5000` | Timeout per automatic lookup or final window check in milliseconds, from 1 to 120,000. |
 | `RUST_RAG_BIN` | `rust-rag` | Executable on PATH or an absolute path, without extra arguments. Prefer an absolute path outside the project, particularly on Windows. |
 | `RUST_RAG_CONFIG` | Project, then user config | Absolute config path or one relative to the Git worktree root, falling back to OpenCode's project directory outside Git. |
+| `RUST_RAG_MERGE_CONFIG` | `1` | Set to `0` to disable merging and use a single config file. |
 | `RUST_RAG_DB` | TOML setting | Override the index path, relative to the project root or absolute. |
 | `RUST_RAG_TOKENIZER` | TOML setting | Override the shared tokenizer JSON path, relative to the project root or absolute. |
 | `RUST_RAG_ENABLE_INDEX` | unset | Set to `1` to register `rag_index`. |

@@ -19,14 +19,15 @@ rust-rag --config examples/demo.toml search "rollback"
 rust-rag --config examples/demo.toml search "Berne"
 ```
 
-The offline demo needs no credentials. It uses a small tokenizer JSON and indexes a PDF, DOCX, XLSX, Markdown file and Python source file. The first query finds the rollback procedure on page 3 of `handbook.pdf`. The second finds cell B7 on sheet Q2 of `plans.xlsx`. If Cargo's bin directory is off PATH, use `cargo run --locked --` in place of `rust-rag`.
+The offline demo needs no credentials. To run it in isolation from your user settings, set `RUST_RAG_MERGE_CONFIG=0` for the demo commands. It uses a small tokenizer JSON and indexes a PDF, DOCX, XLSX, Markdown file and Python source file. The first query finds the rollback procedure on page 3 of `handbook.pdf`. The second finds cell B7 on sheet Q2 of `plans.xlsx`. If Cargo's bin directory is off PATH, use `cargo run --locked --` in place of `rust-rag`.
 
 ## Index a project
 
-From the project directory, create and review [the starter configuration](rag.example.toml). The first command will leave an existing configuration untouched.
+Run these commands from the project directory. With user defaults, `init` creates a short project file containing just roots and a database. Otherwise it creates the [full starter configuration](rag.example.toml). It preserves existing files.
 
 ```sh
 rust-rag init
+rust-rag --json config-path
 # Edit rag.toml and review files, destinations and credential sources.
 rust-rag config validate
 rust-rag trust grant
@@ -37,7 +38,7 @@ rust-rag status
 rust-rag search -k 3 "retry_delay"
 ```
 
-The starter uses local keyword search. Run `index` after edits. It hashes files, skips unchanged inputs, and removes deleted or excluded files. Indexing uses one SQLite transaction. Errors roll back the refresh, so existing readers can continue using the last completed index. Requests already sent to a provider cannot be recalled.
+The full starter uses local keyword search. A project that inherits user settings can use remote services. Review all listed files before granting trust. Run `index` after edits. It hashes files, skips unchanged inputs, and removes deleted or excluded files. Indexing uses one SQLite transaction. Errors roll back the refresh, so existing readers can continue using the last completed index. Requests already sent to a provider cannot be recalled.
 
 * `index --dry-run` lists candidate paths and oversized files without parsing or sending content.
 * `index --skip-errors` omits malformed documents and removes any earlier indexed versions of those documents. Filesystem and model failures still abort the refresh.
@@ -46,45 +47,49 @@ The starter uses local keyword search. Run `index` after edits. It hashes files,
 
 ### Configuration discovery
 
-Run `rust-rag config-path` to see which configuration will be used. The command checks the path without opening an index, reading an API key or contacting a model. The CLI selects **one file** in this order.
+The CLI and OpenCode **merge configuration files by default**. Run `rust-rag --json config-path` to see `configs` in the order they apply, from lowest to highest priority. The result also includes the primary path in `config` (or `null`) and a `requires_trust` flag. Plain `rust-rag config-path` shows just the primary path. Neither command reads API keys, opens an index or calls a model.
 
-1. `--config PATH` or `-c PATH`
-2. `RUST_RAG_CONFIG`
-3. `rag.toml` in the current directory, or the project root for OpenCode
-4. The per-user locations for the current platform
+First, Rust RAG loads the available user settings for your platform.
 
-| Platform | User configuration, in priority order |
+| Platform | User files in load order |
 | --- | --- |
-| Windows | `%LOCALAPPDATA%\rust-rag\rag.toml`, then `%APPDATA%\rust-rag\rag.toml` (Roaming). Windows Known Folders respect redirected locations. |
+| Windows | `%APPDATA%\rust-rag\rag.toml` (Roaming), then `%LOCALAPPDATA%\rust-rag\rag.toml` (Local wins). Windows Known Folders respect redirected locations. |
 | macOS | `~/Library/Application Support/rust-rag/rag.toml` |
 | Linux and other XDG systems | `$XDG_CONFIG_HOME/rust-rag/rag.toml` when the variable is an absolute path, otherwise `~/.config/rust-rag/rag.toml` |
 
-An explicit path must exist. Unreadable files, invalid TOML and broken symlinks stop the operation. Rust RAG never merges files or silently switches to another configuration after an error. `--json config-path` returns `config` (an absolute path or `null`) and a boolean `requires_trust` for the selection.
+Next, Rust RAG applies one project file. It checks `--config PATH` (or `-c PATH`) first, then `RUST_RAG_CONFIG`, then `./rag.toml` in the working directory or OpenCode project root. An explicit override skips the implicit project file and keeps user defaults. An explicit path must exist. Unreadable files, invalid TOML and broken symlinks stop loading.
 
-```sh
-rust-rag init --user
-rust-rag config-path
-rust-rag --config /path/to/another.toml status
+* Later files override individual keys. Tables merge recursively. Arrays such as `paths.roots` and `files.exclude` replace the earlier list in full.
+* A relative path uses the directory of the file that defines that key. Built-in path defaults use the primary file's directory. CLI and environment path overrides still apply last.
+* Changing a model's `base_url` clears its inherited credential settings. Set `api_key_env` or `api_key_keyring` alongside the new URL if needed. Selecting one credential source replaces the other.
+* To use only the highest-priority file, set `RUST_RAG_MERGE_CONFIG=0` in the environment. The switch also accepts `false`, `off` or `no`. Unset it to restore merging. In PowerShell, use `$env:RUST_RAG_MERGE_CONFIG = "0"` and restart OpenCode from that shell.
+
+**Inheriting a chat model.** Keep `[chat]` with your `model`, `base_url` and credential settings in the user config. This project file keeps the index local and inherits the user model for `ask` and `rag_ask`.
+
+```toml
+[paths]
+roots = ["."]
+database = ".rust-rag/index.sqlite3"
 ```
 
-With no overrides, `init` creates a project file and `init --user` creates the preferred per-user file. Both preserve existing files. To create a Roaming config on Windows, use PowerShell with `rust-rag --config "$env:APPDATA\rust-rag\rag.toml" init`.
+If your project already contains sample values from `rust-rag init`, remove any keys you want to inherit. An explicit `model = ""` overrides the user value too. Use `rust-rag config validate` to check the merged settings before granting trust.
 
-**Set explicit roots when using a user config.** The starter's `roots = ["."]` refers to the directory containing the configuration, even when discovered from another project. A user-level configuration can share the same documents and database across many projects. To isolate a project, give it its own reviewed configuration and database. In untrusted project directories, pin a trusted file with `--config` or `RUST_RAG_CONFIG`.
+`rust-rag init --user` creates the preferred per-user file (Local on Windows). To create a Roaming config on Windows, use PowerShell with `rust-rag --config "$env:APPDATA\rust-rag\rag.toml" init`. Set explicit user roots and a database if you want to share a corpus. A user file with `roots = ["."]` indexes its own directory.
 
 ### Project trust
 
-**Upgrading from 0.5.0** requires the 0.6.0 CLI and plugin together. Review a project's `rag.toml` before granting access. Check the roots, exclusions, database and cache destinations, tokenizers, model URLs, proxy and credential names. Existing indexes remain usable when the indexing settings are unchanged.
+**Upgrading from 0.5.0** requires the 0.6.0 CLI and plugin together. Review all active files before granting project access. Check the roots, exclusions, database and cache destinations, tokenizers, model URLs, proxy and credential names. Existing indexes remain usable when the indexing settings are unchanged.
 
 ```sh
-rust-rag config-path
+rust-rag --json config-path
 rust-rag config validate
 rust-rag trust status
-# After reviewing the selected project file
+# After reviewing all listed files
 rust-rag trust grant
 rust-rag doctor
 ```
 
-Automatic discovery of `./rag.toml` requires a matching grant before any configured paths, credentials or providers are used. A blocked project cannot fall through to a user config. Each CLI invocation checks the selected path, resolved target and exact TOML bytes. A different checkout, retargeted symlink or edit, including a comment, needs a matching grant. Regranting replaces the old approval. Run `rust-rag trust revoke` to remove it even when the file has been deleted. A running Rust library instance retains its loaded settings until you reopen it.
+Automatic discovery of `./rag.toml` requires a matching grant before any configured paths, credentials or providers are used. A blocked project cannot fall through to a user config. Each CLI invocation checks the selected path, resolved target and exact TOML bytes of every active file. Adding, removing or editing a layer, switching checkouts or retargeting a symlink can require a new grant. **When upgrading**, existing single-file grants remain valid if the same file is still the only one loaded. If user settings now apply too, review all the listed files and grant trust again. Regranting replaces the old approval. Run `rust-rag trust revoke` to remove it even when the file has been deleted. A running Rust library instance retains its loaded settings until you reopen it.
 
 The `trust` commands manage `./rag.toml` unless you name a file with `--config` or `RUST_RAG_CONFIG`. They store only fingerprints under `rust-rag/trust` in the preferred platform config directory, outside the project. `--json trust status` includes `trusted` and an opaque `revision` when approved. Inspecting status never approves a project. No TOML option can grant trust.
 
@@ -140,7 +145,7 @@ overlap = 48
 
 Every root must exist. A root may name a file or a directory. Overlapping roots are deduplicated by canonical path. Globs match paths relative to **each root**, or the basename for an explicitly named file. Put `**/` before a pattern to match at any depth. Check the dry run carefully when adding nested roots.
 
-Directory walks respect `.gitignore` and `.ignore`. They skip hidden entries, nested symlinks, and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. The active TOML, tokenizers, index and cache are excluded. The default file limit is 16 MiB. Oversized files are reported and omitted.
+Directory walks respect `.gitignore` and `.ignore`. They skip hidden entries, nested symlinks, and common generated directories such as `target`, `node_modules`, `dist`, `build`, `vendor` and `__pycache__`. Explicit roots are resolved directly. All active TOML files, tokenizers, the index and the cache are excluded. The default file limit is 16 MiB. Oversized files are reported and omitted.
 
 Omit `files.extensions` to use the [built-in list](src/scan.rs), which includes Markdown, text, many programming languages and common configuration formats. A custom list replaces the defaults. Extensions are case-insensitive. Extra extensions are read as UTF-8 text.
 
@@ -227,10 +232,10 @@ api_key_keyring = "work-embeddings"  # account label only
 tokenizer_source = "remote"
 ```
 
-First confirm the active configuration and endpoint. Then save the key at the hidden terminal prompt.
+First confirm the active configuration files and endpoint. Then save the key at the hidden terminal prompt.
 
 ```sh
-rust-rag config-path
+rust-rag --json config-path
 rust-rag credential set embeddings
 rust-rag credential check embeddings
 ```
@@ -278,12 +283,19 @@ context_limit = 4096
 
 The default body is `{"model":"embedding-model","text":"Which branch ships?"}`. The server should return a JSON object such as `{"tokens":[40,12,65,9]}` or `{"count":4}`. The aliases `token_count` and `num_tokens` are also accepted. If the response includes `max_model_len`, Rust uses the smaller of that value and the configured context window. Counts must cover the whole input, including any embedding special tokens the server adds. Unavailable endpoints, invalid replies, conflicting counts and reported truncation stop the affected request.
 
-Tokenization is a provider extension. With a base of `https://host/proxy/v1`, the default route is `https://host/proxy/v1/tokenize`. A bare host also gets `/v1/tokenize`. To customize the request, add either of these optional settings alongside `tokenizer_source = "remote"` in the relevant model section.
+Tokenization is a provider extension. With a base of `https://host/proxy/v1`, the default route is `https://host/proxy/v1/tokenize`. A bare host also gets `/v1/tokenize`. An explicit `tokenize_endpoint` is an absolute path on the same host, including any proxy prefix.
+
+**vLLM** expects a raw string in `prompt`. For [native vLLM](https://github.com/vllm-project/vllm/blob/main/vllm/entrypoints/serve/tokenize/api_router.py), put the following settings inside each existing `[embeddings]` or `[reranker]` section that uses it. Keep the model ID and OpenAI-compatible base URL in that section.
 
 ```toml
-tokenize_endpoint = "/v1/tokenize"  # absolute path on the same host, including any proxy prefix
-tokenize_field = "prompt"          # replaces "text" with "prompt", "input" or "content"
+tokenizer_source = "remote"
+tokenize_endpoint = "/tokenize"
+tokenize_field = "prompt"
 ```
+
+If a gateway exposes `/v1/tokenize`, keep its path and set `tokenize_field = "prompt"`. Check with `rust-rag doctor --online` after reviewing any changed project settings. This sends synthetic probes for active models.
+
+When `tokenize_field` is omitted, Rust RAG starts with `prompt` for `/tokenize` and `text` elsewhere. If an HTTP 422 validation response clearly identifies one missing field (`prompt`, `text`, `input` or `content`), it retries once on the same route and remembers the working field for that model during the operation. Explicit fields stay fixed. Ambiguous failures stop the request. Token counts and reported context limits are checked after a retry as usual.
 
 **What leaves your machine.** Remote counting sends each input to the tokenizer before the model call, including text that may turn out to be too long. Native reranking counts queries and candidate documents separately. Chat reranking sends the serialized scoring messages. Fitting a long document may require several tokenizer calls for shorter prefixes. Rust reuses recent counts within the operation. Only the opt-in [persistent cache](#persistent-model-cache) retains counts across operations. Neither the OpenCode conversation nor the `ask` generation prompt is sent to these tokenizers.
 
@@ -416,7 +428,7 @@ The plugin also registers `rag_status`, `rag_search` and `rag_ask`. Set `RUST_RA
 
 ## Library and tests
 
-The blocking [Rust API](src/lib.rs) exposes `Rag::discover()` for automatic configuration selection, `Rag::open(path)` for a manual file, `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer` and `sources`. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
+The blocking [Rust API](src/lib.rs) uses `Rag::discover()` for automatic layered loading. Use `Config::discover(Some(path))` with `Rag::new` to match CLI `--config` behavior. `Config::sources()` lists the loaded files. `Config::load(path)` and `Rag::open(path)` always use one explicit file in isolation. Operations include `plan`, `index`, `status`, `search`, `context`, `fit` and `ask`. For scripts, `--json` returns a single JSON object on stdout. Failures exit nonzero. Diagnostics write their report to stdout. Other commands report errors on stderr. Search returns `hits`. Ask returns `answer` and `sources`. Each passage carries an ID, path, location, start and end line, score and text. The `context` command reads the question from stdin and returns the rendered `context` and `chunks` count. An empty result also reports `skip_reason` (`disabled`, `empty_query`, `conversational`, `budget`, `no_matches` or `below_min_score`). The local `fit` command accepts a JSON prompt on stdin and returns adjusted messages and usage without calling any remote service.
 
 ```sh
 cargo fmt --all -- --check

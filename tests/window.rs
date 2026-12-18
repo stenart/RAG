@@ -71,6 +71,7 @@ impl Project {
                 .current_dir(self.dir.path())
                 .env("RUST_RAG_CONFIG", "rag.toml")
                 .env_remove("RUST_RAG_TOKENIZER")
+                .env("RUST_RAG_MERGE_CONFIG", "0")
                 .env_remove("RUST_RAG_DB")
                 .env("TEST_EMBED_KEY", "model-secret")
                 .arg("--json")

@@ -2,7 +2,11 @@
 use std::{io::Read, time::Duration};
 
 use anyhow::{Context, Result, ensure};
-use reqwest::{NoProxy, Proxy, Url, blocking::Client, redirect::Policy};
+use reqwest::{
+    NoProxy, Proxy, Url,
+    blocking::{Client, Response},
+    redirect::Policy,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use zeroize::Zeroizing;
@@ -12,6 +16,7 @@ use crate::{Config, config::Model, credentials};
 pub(crate) struct Endpoint {
     client: Client,
     pub model: String,
+    pub section: String,
     base: Url,
     key: Option<Zeroizing<String>>,
 }
@@ -20,7 +25,7 @@ impl Endpoint {
     pub fn new(settings: &Config, cfg: &Model, section: &str) -> Result<Self> {
         ensure!(
             !cfg.model.trim().is_empty(),
-            "configure {section}.model in your TOML file"
+            "configure {section}.model in your TOML file. Check the files shown by rust-rag --json config-path and set model under [{section}]"
         );
         let url = cfg.endpoint_url(section)?;
         let key = credentials::resolve(cfg, section, &url)?;
@@ -42,6 +47,7 @@ impl Endpoint {
         Ok(Self {
             client,
             model: cfg.model.clone(),
+            section: section.to_owned(),
             base: url,
             key,
         })
@@ -60,6 +66,12 @@ impl Endpoint {
     }
 
     pub fn send<T: DeserializeOwned>(&self, route: &str, body: &Value) -> Result<T> {
+        self.decode(route, self.post(route, body)?)
+    }
+
+    // Tokenizers can inspect HTTP 422 before ordinary response decoding.
+    // Both paths share the same authentication, proxy and redirect policy.
+    pub fn post(&self, route: &str, body: &Value) -> Result<Response> {
         // Set only the path, so the model key cannot be redirected to another origin.
         let mut url = self.base.clone();
         if route.starts_with('/') {
@@ -71,9 +83,11 @@ impl Endpoint {
         if let Some(key) = &self.key {
             req = req.bearer_auth(key.as_str());
         }
-        let response = req
-            .send()
-            .with_context(|| format!("request to {route} failed"))?;
+        req.send()
+            .with_context(|| format!("request to {route} failed"))
+    }
+
+    pub fn decode<T: DeserializeOwned>(&self, route: &str, response: Response) -> Result<T> {
         // Never echo arbitrary server error bodies, which may contain inputs or secrets.
         ensure!(
             response.status().is_success(),

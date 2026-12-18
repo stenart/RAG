@@ -296,21 +296,19 @@ fn check_model(
     } else {
         match probe() {
             Ok(()) => report.add(name, Pass, "Synthetic request and response checks passed."),
-            Err(e) if e.is::<reqwest::Error>() => report.add(
-                name,
-                Error,
-                "Request failed. Check connectivity, TLS trust and proxy settings.",
-            ),
-            Err(e) if e.is::<serde_json::Error>() => report.add(
-                name,
-                Error,
-                "Invalid JSON response. Check the provider's API format and routes.",
-            ),
-            Err(_) => report.add(
-                name,
-                Error,
-                "Probe failed. Check credentials, endpoint, model, tokenizer and context limit.",
-            ),
+            Err(e) => {
+                let message = if let Some(err) = e.downcast_ref::<crate::tokenize::SchemaError>() {
+                    err.to_string()
+                } else if e.is::<reqwest::Error>() {
+                    "Request failed. Check connectivity, TLS trust and proxy settings.".into()
+                } else if e.is::<serde_json::Error>() {
+                    "Invalid JSON response. Check the provider's API format and routes.".into()
+                } else {
+                    "Probe failed. Check credentials, endpoint, model, tokenizer and context limit."
+                        .into()
+                };
+                report.add(name, Error, message);
+            }
         }
     }
 }

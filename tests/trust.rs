@@ -18,6 +18,7 @@ fn cli(cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env_remove("RUST_RAG_CONFIG")
+        .env_remove("RUST_RAG_MERGE_CONFIG")
         .env_remove("RUST_RAG_DB")
         .env_remove("RUST_RAG_TOKENIZER")
         .env("HOME", &profile)

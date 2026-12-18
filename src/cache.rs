@@ -232,6 +232,12 @@ impl Cache {
             &model.model,
         ))?);
         let mut keys = blake3::Hasher::new_derive_key("rust-rag cache v1");
+        // Counts produced before automatic schema selection may have been
+        // measured with a different default request field.
+        if model.tokenizer_source == Some(TokenizerSource::Remote) && model.tokenize_field.is_none()
+        {
+            keys.update(b"auto-field-v1");
+        }
         keys.update(scope.as_bytes());
         endpoint.scope_key(&mut keys);
         // Local tokenization is always recomputed before consulting the embedding cache.

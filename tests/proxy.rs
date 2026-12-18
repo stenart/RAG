@@ -72,6 +72,7 @@ tokenizer_source="remote"
             cmd.env_remove(key).env_remove(key.to_ascii_lowercase());
         }
         cmd.env_remove("REQUEST_METHOD")
+            .env("RUST_RAG_MERGE_CONFIG", "0")
             .env_remove("RUST_RAG_DB")
             .env_remove("RUST_RAG_TOKENIZER")
             .env_remove("RUST_RAG_CONFIG")

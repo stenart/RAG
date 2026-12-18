@@ -7,6 +7,8 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+use crate::trust::Source;
+
 pub const EXAMPLE: &str = include_str!("../rag.example.toml");
 
 #[derive(Debug, Deserialize)]
@@ -28,7 +30,7 @@ pub struct Config {
     pub timeout_seconds: u64,
     pub embedding_batch_size: usize,
     #[serde(skip)]
-    pub(crate) source: PathBuf,
+    pub(crate) sources: Vec<PathBuf>,
 }
 
 /// Shared HTTP policy for Rust requests, including remote tokenization.
@@ -272,7 +274,7 @@ impl Default for Config {
             context_limit: 32768,
             timeout_seconds: 90,
             embedding_batch_size: 16,
-            source: PathBuf::new(),
+            sources: Vec::new(),
         }
     }
 }
@@ -315,8 +317,34 @@ impl Default for Retrieval {
     }
 }
 
+// Merge only keys present in the TOML. Applying serde defaults to each layer
+// first would replace inherited settings with defaults such as an empty model.
+fn overlay(base: &mut toml::Table, layer: &toml::Table) {
+    for (name, value) in layer {
+        if let (Some(toml::Value::Table(lower)), toml::Value::Table(upper)) =
+            (base.get_mut(name), value)
+        {
+            if matches!(name.as_str(), "chat" | "embeddings" | "reranker")
+                && ((upper.contains_key("base_url")
+                    && upper.get("base_url") != lower.get("base_url"))
+                    || upper.contains_key("api_key_env")
+                    || upper.contains_key("api_key_keyring"))
+            {
+                // A credential belongs to one endpoint. A more specific layer
+                // can also replace the credential source without selecting both.
+                lower.remove("api_key_env");
+                lower.remove("api_key_keyring");
+            }
+            overlay(lower, upper);
+        } else {
+            // Ordered lists (including roots and exclusions) replace as a unit.
+            base.insert(name.clone(), value.clone());
+        }
+    }
+}
+
 impl Config {
-    /// Load the first matching project or per-user configuration, or an explicit override.
+    /// Merge user defaults with the selected project or an explicit override.
     pub fn discover(explicit: Option<&Path>) -> Result<Self> {
         crate::discovery::select(explicit)?
             .context(
@@ -325,52 +353,94 @@ impl Config {
             .load()
     }
 
-    /// Load an explicitly trusted file. Relative paths resolve against its real directory.
+    /// Parse exactly one file without consulting the user's environment.
+    /// Use `Config::discover(Some(path))` for the CLI's layered --config behavior.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        Self::load_checked(path.as_ref(), false)
+        Self::parse(&[Source::read(path.as_ref())?])
     }
 
-    pub(crate) fn load_checked(path: &Path, requires_trust: bool) -> Result<Self> {
-        let source = crate::trust::Source::read(path, requires_trust)?;
-        Self::parse(source.file, &source.raw)
+    /// The paths used by this configuration, lowest priority first.
+    pub fn sources(&self) -> &[PathBuf] {
+        &self.sources
     }
 
-    pub(crate) fn parse(file: PathBuf, raw: &str) -> Result<Self> {
-        // The default TOML diagnostic prints entire lines, which can include
-        // accidentally pasted credentials. Only include the location and reason.
-        let mut cfg: Config = toml::from_str(raw).map_err(|e: toml::de::Error| {
-            let at = e
-                .span()
-                .map(|span| {
-                    let line = raw.as_bytes()[..span.start]
-                        .iter()
-                        .filter(|&&b| b == b'\n')
-                        .count()
-                        + 1;
-                    format!(" at line {line}")
-                })
-                .unwrap_or_default();
-            anyhow::anyhow!("invalid config {}{at}: {}", file.display(), e.message())
-        })?;
-        let dir = file.parent().context("missing config directory")?;
-        for entry in cfg
-            .paths
-            .roots
-            .iter_mut()
-            .chain(std::iter::once(&mut cfg.paths.database))
-            .chain(cfg.cache.path.iter_mut())
-            .chain(cfg.paths.tokenizer.iter_mut())
-            .chain(cfg.injection.tokenizer.iter_mut())
-            .chain(cfg.chat.tokenizer.iter_mut())
-            .chain(cfg.embeddings.tokenizer.iter_mut())
-            .chain(cfg.reranker.endpoint.tokenizer.iter_mut())
-        {
-            ensure!(!entry.as_os_str().is_empty(), "paths cannot be empty");
-            *entry = dir.join(&*entry);
+    pub(crate) fn parse(sources: &[Source]) -> Result<Self> {
+        let primary = sources.last().context("missing configuration")?;
+        let mut tables = Vec::new();
+        let mut merged = toml::Table::new();
+        for source in sources {
+            // Do not display whole TOML lines, which can contain credentials.
+            let table: toml::Table =
+                toml::from_str(&source.raw).map_err(|e: toml::de::Error| {
+                    let at = e
+                        .span()
+                        .map(|span| {
+                            let line = source.raw.as_bytes()[..span.start]
+                                .iter()
+                                .filter(|&&b| b == b'\n')
+                                .count()
+                                + 1;
+                            format!(" at line {line}")
+                        })
+                        .unwrap_or_default();
+                    anyhow::anyhow!(
+                        "invalid config {}{at}: {}",
+                        source.file.display(),
+                        e.message()
+                    )
+                })?;
+            // Check the schema of each source, even if a later file would mask
+            // an invalid type. Check constraints across fields after merging.
+            if sources.len() > 1 {
+                Self::decode(table.clone(), &source.file)?;
+            }
+            overlay(&mut merged, &table);
+            tables.push((source, table));
         }
-        cfg.source = file;
+        let mut cfg = Self::decode(merged, &primary.file)?;
+        // Each path belongs to the file which supplied that key. Paths from
+        // built-in defaults use the topmost file, including the default root.
+        let resolve = |entry: &mut PathBuf, section: &str, key: &str| -> Result<()> {
+            ensure!(!entry.as_os_str().is_empty(), "paths cannot be empty");
+            let origin = tables
+                .iter()
+                .rev()
+                .find(|(_, table)| table.get(section).and_then(|v| v.get(key)).is_some())
+                .map(|(src, _)| *src)
+                .unwrap_or(primary);
+            let dir = origin.file.parent().context("missing config directory")?;
+            *entry = dir.join(&*entry);
+            Ok(())
+        };
+        for root in &mut cfg.paths.roots {
+            resolve(root, "paths", "roots")?;
+        }
+        resolve(&mut cfg.paths.database, "paths", "database")?;
+        for (entry, section, key) in [
+            (&mut cfg.cache.path, "cache", "path"),
+            (&mut cfg.paths.tokenizer, "paths", "tokenizer"),
+            (&mut cfg.injection.tokenizer, "injection", "tokenizer"),
+            (&mut cfg.chat.tokenizer, "chat", "tokenizer"),
+            (&mut cfg.embeddings.tokenizer, "embeddings", "tokenizer"),
+            (
+                &mut cfg.reranker.endpoint.tokenizer,
+                "reranker",
+                "tokenizer",
+            ),
+        ] {
+            if let Some(path) = entry {
+                resolve(path, section, key)?;
+            }
+        }
+        cfg.sources = sources.iter().map(|s| s.file.clone()).collect();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn decode(table: toml::Table, file: &Path) -> Result<Self> {
+        table.try_into().map_err(|e: toml::de::Error| {
+            anyhow::anyhow!("invalid config {}: {}", file.display(), e.message())
+        })
     }
 
     /// Validate settings without opening the configured paths or contacting providers.

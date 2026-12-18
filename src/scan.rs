@@ -57,7 +57,7 @@ pub(crate) fn discover(cfg: &Config) -> Result<Plan> {
     let excludes = exclusions(cfg)?;
     let mut files = BTreeSet::new();
     let mut oversized = BTreeSet::new();
-    let mut reserved = vec![cfg.source.clone()];
+    let mut reserved = cfg.sources.clone();
     let cache = crate::cache::path(cfg);
     for path in [&cfg.paths.database, &cache]
         .into_iter()

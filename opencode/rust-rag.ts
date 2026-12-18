@@ -229,10 +229,10 @@ const RustRag: Plugin = async ({ directory, worktree, client }) => {
   ) {
     signal.throwIfAborted()
     if (!configured(config)) {
-      throw new Error("No usable Rust RAG config. Check rust-rag config-path and RUST_RAG_CONFIG, then restart OpenCode.")
+      throw new Error("No usable Rust RAG config. Check rust-rag --json config-path and RUST_RAG_CONFIG, then restart OpenCode.")
     }
     if (!await approvedRevision(signal)) {
-      throw new Error("Project trust could not be verified. Ask the user to review rag.toml and check rust-rag trust status in their terminal.")
+      throw new Error("Project trust could not be verified. Ask the user to review the files listed by rust-rag --json config-path and check rust-rag trust status in their terminal.")
     }
     const argv = [...flags, command]
     if (input?.top_k !== undefined) argv.push("--top-k", String(input.top_k))

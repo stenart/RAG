@@ -1,6 +1,8 @@
 # 'rust-rag init' creates ./rag.toml. 'rust-rag init --user' creates a user config.
-# 'rust-rag config-path' reports the selected file. Paths are relative to that file.
-# Review a project file after edits and run 'rust-rag trust grant' before use.
+# 'rust-rag --json config-path' lists all layers, lowest priority first.
+# Paths are relative to the file defining them. Omit keys to inherit user settings.
+# To load only the primary file, set RUST_RAG_MERGE_CONFIG=0 in your environment.
+# After edits, review all active files before running 'rust-rag trust grant'.
 # 'rust-rag doctor' checks local resources. Add --online for synthetic requests.
 # For a shared user config, set roots to the directories you want to search.
 # Replace 32768 with the API's context window in tokens. No input/output quotas.
@@ -89,8 +91,9 @@ candidates = 30
 # context_limit = 8192
 # Choose remote or local independently for each model, including chat reranking.
 # tokenizer_source = "remote"   # POST /v1/tokenize on this model's host
-# tokenize_field = "text"       # text (default), prompt, input or content
-# tokenize_endpoint = "/v1/tokenize"  # optional path from the host root
+# For native vLLM use these two lines. Keep /v1/tokenize if your gateway uses it.
+# tokenize_endpoint = "/tokenize"  # absolute path on this host
+# tokenize_field = "prompt"        # text, prompt, input or content
 # For local counting, set tokenizer_source = "local" and provide a JSON file.
 # tokenizer = "models/reranker/tokenizer.json"
 
@@ -103,9 +106,10 @@ model = "text-embedding-3-small"
 # context_limit = 8192
 # tokenizer_source = "local"    # requires tokenizer below or paths.tokenizer
 # tokenizer = "models/embeddings/tokenizer.json"
-# For remote counting, change tokenizer_source to "remote".
-# tokenize_field = "text"
-# tokenize_endpoint = "/v1/tokenize"
+# For remote counting, change tokenizer_source to "remote" (default /v1/tokenize).
+# For native vLLM use these two lines. Keep /v1/tokenize if your gateway uses it.
+# tokenize_endpoint = "/tokenize"
+# tokenize_field = "prompt"
 # Omitting tokenizer_source keeps the existing model JSON, shared JSON,
 # then UTF-8 byte fallback. Explicit local or remote never falls back to bytes.
 
